@@ -5,6 +5,9 @@ import android.app.Activity
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.SoundPool
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -14,34 +17,47 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.random.Random
 
 private val VoidBlack = Color(0xFF050705)
 private val CardBlack = Color(0xFF0D120D)
 private val NeonGreen = Color(0xFF39FF14)
 private val DimGreen = Color(0xFF1A3A15)
 private val DeleteRed = Color(0xFFFF2A55)
+private val QueueAmber = Color(0xFFFFB800)
 
 private sealed interface HistoryEntry {
     val uri: Uri
@@ -61,6 +77,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun EasyRemoveApp() {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+
     val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_IMAGES
     } else {
@@ -71,6 +89,75 @@ fun EasyRemoveApp() {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
         )
+    }
+
+    // --- SoundPool for instant SFX ---
+    val soundPool = remember {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        SoundPool.Builder().setMaxStreams(4).setAudioAttributes(attrs).build()
+    }
+    val sfxKeep = remember { soundPool.load(context, R.raw.keep, 1) }
+    val sfxDelete = remember { soundPool.load(context, R.raw.delete, 1) }
+    val sfxAllDelete = remember { soundPool.load(context, R.raw.all_delete, 1) }
+    val sfxSwitchMode = remember { soundPool.load(context, R.raw.switch_mode, 1) }
+
+    fun playSfx(soundId: Int) {
+        soundPool.play(soundId, 1f, 1f, 1, 0, 1f)
+    }
+
+    // --- Background Music Controls + Random Indian Song ---
+    var bgmEnabled by remember { mutableStateOf(true) }
+    var bgmVolume by remember { mutableFloatStateOf(0.25f) }
+    var showVolumeSlider by remember { mutableStateOf(false) }
+    var isDuckingForRandomSong by remember { mutableStateOf(false) }
+
+    val bgmPlayer = remember {
+        MediaPlayer.create(context, R.raw.background_music)?.apply {
+            isLooping = true
+            setVolume(0.25f, 0.25f)
+        }
+    }
+
+    fun applyBgmState() {
+        val player = bgmPlayer ?: return
+        val effectiveVol = if (!bgmEnabled) 0f else if (isDuckingForRandomSong) bgmVolume * 0.2f else bgmVolume
+        player.setVolume(effectiveVol, effectiveVol)
+        if (bgmEnabled && !player.isPlaying) {
+            runCatching { player.start() }
+        } else if (!bgmEnabled && player.isPlaying) {
+            runCatching { player.pause() }
+        }
+    }
+
+    LaunchedEffect(bgmEnabled, bgmVolume, isDuckingForRandomSong) {
+        applyBgmState()
+    }
+
+    DisposableEffect(Unit) {
+        if (bgmEnabled) bgmPlayer?.start()
+        onDispose {
+            soundPool.release()
+            bgmPlayer?.release()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            val waitMs = Random.nextLong(from = 180_000L, until = 600_000L)
+            delay(waitMs)
+            val randomPlayer = MediaPlayer.create(context, R.raw.indian_song)
+            if (randomPlayer != null) {
+                isDuckingForRandomSong = true
+                randomPlayer.setOnCompletionListener { mp ->
+                    mp.release()
+                    isDuckingForRandomSong = false
+                }
+                randomPlayer.start()
+            }
+        }
     }
 
     var screenshotsOnly by remember { mutableStateOf(true) }
@@ -93,15 +180,15 @@ fun EasyRemoveApp() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasPermission = granted
-        if (granted) {
-            reloadLibrary()
-        }
+        if (granted) reloadLibrary()
     }
 
     val batchDeleteLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
+            playSfx(sfxAllDelete)
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             val deletedSet = pendingDelete.toSet()
             photos = photos.filterNot { it in deletedSet }
             pendingDelete = emptyList()
@@ -109,22 +196,19 @@ fun EasyRemoveApp() {
             currentIndex = currentIndex.coerceAtMost(photos.size)
             statusText = "BATCH DELETED"
         } else {
-            // Keep pendingDelete intact and do not skip any photo.
             statusText = "DELETE CANCELLED — QUEUE KEPT"
         }
         offsetX = 0f
     }
 
     LaunchedEffect(hasPermission, screenshotsOnly) {
-        if (hasPermission) {
-            reloadLibrary()
-        }
+        if (hasPermission) reloadLibrary()
     }
 
     fun queueDelete(uri: Uri) {
-        if (uri !in pendingDelete) {
-            pendingDelete = pendingDelete + uri
-        }
+        playSfx(sfxDelete)
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        if (uri !in pendingDelete) pendingDelete = pendingDelete + uri
         history = history + HistoryEntry.QueuedDelete(uri)
         currentIndex += 1
         offsetX = 0f
@@ -132,6 +216,8 @@ fun EasyRemoveApp() {
     }
 
     fun keepPhoto(uri: Uri) {
+        playSfx(sfxKeep)
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         history = history + HistoryEntry.Kept(uri)
         currentIndex += 1
         offsetX = 0f
@@ -140,6 +226,8 @@ fun EasyRemoveApp() {
 
     fun undoLast() {
         val last = history.lastOrNull() ?: return
+        playSfx(sfxSwitchMode)
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         history = history.dropLast(1)
         if (last is HistoryEntry.QueuedDelete) {
             pendingDelete = pendingDelete.filterNot { it == last.uri }
@@ -158,6 +246,7 @@ fun EasyRemoveApp() {
             ).intentSender
             batchDeleteLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
         } else {
+            playSfx(sfxAllDelete)
             var removed = 0
             pendingDelete.forEach { uri ->
                 removed += context.contentResolver.delete(uri, null, null)
@@ -170,6 +259,23 @@ fun EasyRemoveApp() {
             statusText = "DELETED $removed"
         }
     }
+
+    val dragFraction = (abs(offsetX) / 260f).coerceIn(0f, 1f)
+    val targetGlowColor = when {
+        offsetX < -80f -> DeleteRed
+        offsetX > 80f -> NeonGreen
+        pendingDelete.isNotEmpty() -> QueueAmber.copy(alpha = 0.55f)
+        else -> NeonGreen.copy(alpha = 0.5f)
+    }
+    val glowColor by animateColorAsState(targetValue = targetGlowColor, label = "glowColor")
+    val glowAlpha by animateFloatAsState(
+        targetValue = (0.28f + dragFraction * 0.52f).coerceIn(0f, 0.85f),
+        label = "glowAlpha"
+    )
+    val cardScale by animateFloatAsState(
+        targetValue = 1f - (dragFraction * 0.04f),
+        label = "cardScale"
+    )
 
     Box(
         modifier = Modifier
@@ -197,14 +303,35 @@ fun EasyRemoveApp() {
                         fontWeight = FontWeight.Black,
                         letterSpacing = 2.sp
                     )
-                    Text(
-                        text = if (photos.isNotEmpty() && currentIndex < photos.size) {
-                            "${currentIndex + 1} / ${photos.size}"
-                        } else "0 / ${photos.size}",
-                        color = NeonGreen.copy(alpha = 0.8f),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (pendingDelete.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(DeleteRed.copy(alpha = 0.2f))
+                                    .border(1.dp, DeleteRed, CircleShape)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Q:${pendingDelete.size}",
+                                    color = DeleteRed,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Black
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (photos.isNotEmpty() && currentIndex < photos.size) {
+                                "${currentIndex + 1} / ${photos.size}"
+                            } else "0 / ${photos.size}",
+                            color = NeonGreen.copy(alpha = 0.8f),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
 
                 Row(
@@ -214,7 +341,11 @@ fun EasyRemoveApp() {
                 ) {
                     FilterChip(
                         selected = screenshotsOnly,
-                        onClick = { screenshotsOnly = !screenshotsOnly },
+                        onClick = {
+                            playSfx(sfxSwitchMode)
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            screenshotsOnly = !screenshotsOnly
+                        },
                         label = {
                             Text(
                                 if (screenshotsOnly) "SCREENSHOTS ONLY" else "ALL PHOTOS",
@@ -230,14 +361,87 @@ fun EasyRemoveApp() {
                         )
                     )
 
-                    TextButton(
-                        onClick = { undoLast() },
-                        enabled = history.isNotEmpty()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        // BGM Toggle
+                        FilledTonalIconButton(
+                            onClick = {
+                                bgmEnabled = !bgmEnabled
+                                statusText = if (bgmEnabled) "BGM ON" else "BGM MUTED"
+                            },
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = if (bgmEnabled) DimGreen else CardBlack,
+                                contentColor = if (bgmEnabled) NeonGreen else NeonGreen.copy(alpha = 0.4f)
+                            ),
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Text(
+                                text = if (bgmEnabled) "♪" else "×",
+                                fontWeight = FontWeight.Black,
+                                fontSize = 15.sp
+                            )
+                        }
+
+                        // BGM Volume Slider Toggle
+                        FilledTonalIconButton(
+                            onClick = { showVolumeSlider = !showVolumeSlider },
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = if (showVolumeSlider) NeonGreen.copy(alpha = 0.22f) else CardBlack,
+                                contentColor = NeonGreen
+                            ),
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Text(
+                                text = "${(bgmVolume * 100).roundToInt()}%",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
+                            )
+                        }
+
+                        TextButton(
+                            onClick = { undoLast() },
+                            enabled = history.isNotEmpty()
+                        ) {
+                            Text(
+                                "UNDO",
+                                color = if (history.isNotEmpty()) NeonGreen else NeonGreen.copy(alpha = 0.3f),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                if (showVolumeSlider) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(CardBlack)
+                            .border(1.dp, NeonGreen.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            "UNDO",
-                            color = if (history.isNotEmpty()) NeonGreen else NeonGreen.copy(alpha = 0.3f),
-                            fontWeight = FontWeight.Bold
+                            text = "BGM VOL",
+                            color = NeonGreen,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Black
+                        )
+                        Slider(
+                            value = bgmVolume,
+                            onValueChange = { value ->
+                                bgmVolume = value
+                                if (value > 0f && !bgmEnabled) bgmEnabled = true
+                            },
+                            colors = SliderDefaults.colors(
+                                thumbColor = NeonGreen,
+                                activeTrackColor = NeonGreen,
+                                inactiveTrackColor = DimGreen
+                            ),
+                            modifier = Modifier.weight(1f)
                         )
                     }
                 }
@@ -314,10 +518,26 @@ fun EasyRemoveApp() {
                         .padding(vertical = 16.dp),
                     contentAlignment = Alignment.Center
                 ) {
+                    // Ambient neon glow layer behind the card
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 4.dp, vertical = 8.dp)
+                            .alpha(glowAlpha)
+                            .blur(34.dp)
+                            .background(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(glowColor, Color.Transparent)
+                                ),
+                                shape = RoundedCornerShape(28.dp)
+                            )
+                    )
+
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .offset { IntOffset(offsetX.roundToInt(), 0) }
+                            .scale(cardScale)
                             .rotate(offsetX / 45f)
                             .clip(RoundedCornerShape(20.dp))
                             .background(CardBlack)
