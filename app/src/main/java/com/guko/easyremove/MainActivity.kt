@@ -97,12 +97,13 @@ fun EasyRemoveApp() {
             .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
-        SoundPool.Builder().setMaxStreams(4).setAudioAttributes(attrs).build()
+        SoundPool.Builder().setMaxStreams(5).setAudioAttributes(attrs).build()
     }
     val sfxKeep = remember { soundPool.load(context, R.raw.keep, 1) }
     val sfxDelete = remember { soundPool.load(context, R.raw.delete, 1) }
     val sfxAllDelete = remember { soundPool.load(context, R.raw.all_delete, 1) }
     val sfxSwitchMode = remember { soundPool.load(context, R.raw.switch_mode, 1) }
+    val sfxUndo = remember { soundPool.load(context, R.raw.undo, 1) }
 
     fun playSfx(soundId: Int) {
         soundPool.play(soundId, 1f, 1f, 1, 0, 1f)
@@ -226,7 +227,7 @@ fun EasyRemoveApp() {
 
     fun undoLast() {
         val last = history.lastOrNull() ?: return
-        playSfx(sfxSwitchMode)
+        playSfx(sfxUndo)
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         history = history.dropLast(1)
         if (last is HistoryEntry.QueuedDelete) {
@@ -365,7 +366,6 @@ fun EasyRemoveApp() {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        // BGM Toggle
                         FilledTonalIconButton(
                             onClick = {
                                 bgmEnabled = !bgmEnabled
@@ -384,7 +384,6 @@ fun EasyRemoveApp() {
                             )
                         }
 
-                        // BGM Volume Slider Toggle
                         FilledTonalIconButton(
                             onClick = { showVolumeSlider = !showVolumeSlider },
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
@@ -518,7 +517,6 @@ fun EasyRemoveApp() {
                         .padding(vertical = 16.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    // Ambient neon glow layer behind the card
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
