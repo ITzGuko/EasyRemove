@@ -5,6 +5,10 @@ import android.app.Activity
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.SoundPool
@@ -162,12 +166,14 @@ fun EasyRemoveApp() {
     }
 
     var screenshotsOnly by remember { mutableStateOf(true) }
+    var tiltEnabled by remember { mutableStateOf(false) }
     var photos by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var currentIndex by remember { mutableIntStateOf(0) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var pendingDelete by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var history by remember { mutableStateOf<List<HistoryEntry>>(emptyList()) }
     var statusText by remember { mutableStateOf("LEFT: QUEUE DELETE  |  RIGHT: KEEP") }
+    var lastTiltTriggerMs by remember { mutableLongStateOf(0L) }
 
     fun reloadLibrary() {
         photos = loadPhotos(context, screenshotsOnly)
@@ -223,6 +229,53 @@ fun EasyRemoveApp() {
         currentIndex += 1
         offsetX = 0f
         statusText = "KEPT"
+    }
+
+    // --- Accelerometer Tilt (optional alongside manual swipe/buttons) ---
+    val currentPhotosState by rememberUpdatedState(photos)
+    val currentIndexState by rememberUpdatedState(currentIndex)
+    val hasPermissionState by rememberUpdatedState(hasPermission)
+
+    DisposableEffect(tiltEnabled) {
+        if (!tiltEnabled) return@DisposableEffect onDispose {}
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val sensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            ?: return@DisposableEffect onDispose {}
+
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                if (!hasPermissionState) return
+                val list = currentPhotosState
+                val idx = currentIndexState
+                if (idx >= list.size) return
+
+                val x = event.values[0] // positive = tilted left, negative = tilted right
+                val now = System.currentTimeMillis()
+                if (abs(x) < 2.2f) {
+                    offsetX = 0f
+                    return
+                }
+                offsetX = (-x * 45f).coerceIn(-360f, 360f)
+
+                if (now - lastTiltTriggerMs < 750L) return
+                val uri = list[idx]
+                if (x > 5.2f) {
+                    lastTiltTriggerMs = now
+                    queueDelete(uri)
+                } else if (x < -5.2f) {
+                    lastTiltTriggerMs = now
+                    keepPhoto(uri)
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+
+        sensorManager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
+        onDispose {
+            sensorManager.unregisterListener(listener)
+            offsetX = 0f
+        }
     }
 
     fun undoLast() {
@@ -340,27 +393,51 @@ fun EasyRemoveApp() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    FilterChip(
-                        selected = screenshotsOnly,
-                        onClick = {
-                            playSfx(sfxSwitchMode)
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            screenshotsOnly = !screenshotsOnly
-                        },
-                        label = {
-                            Text(
-                                if (screenshotsOnly) "SCREENSHOTS ONLY" else "ALL PHOTOS",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = screenshotsOnly,
+                            onClick = {
+                                playSfx(sfxSwitchMode)
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                screenshotsOnly = !screenshotsOnly
+                            },
+                            label = {
+                                Text(
+                                    if (screenshotsOnly) "SCREENSHOTS" else "ALL",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = DimGreen,
+                                selectedLabelColor = NeonGreen,
+                                containerColor = CardBlack,
+                                labelColor = NeonGreen.copy(alpha = 0.7f)
                             )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = DimGreen,
-                            selectedLabelColor = NeonGreen,
-                            containerColor = CardBlack,
-                            labelColor = NeonGreen.copy(alpha = 0.7f)
                         )
-                    )
+
+                        FilterChip(
+                            selected = tiltEnabled,
+                            onClick = {
+                                playSfx(sfxSwitchMode)
+                                tiltEnabled = !tiltEnabled
+                                statusText = if (tiltEnabled) "TILT ON (HOLD FLAT TO REST)" else "TILT OFF"
+                            },
+                            label = {
+                                Text(
+                                    if (tiltEnabled) "TILT ON" else "TILT OFF",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = NeonGreen.copy(alpha = 0.22f),
+                                selectedLabelColor = NeonGreen,
+                                containerColor = CardBlack,
+                                labelColor = NeonGreen.copy(alpha = 0.7f)
+                            )
+                        )
+                    }
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
