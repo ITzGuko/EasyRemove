@@ -50,6 +50,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -69,6 +72,31 @@ private sealed interface HistoryEntry {
     data class QueuedDelete(override val uri: Uri) : HistoryEntry
 }
 
+private data class SfxBank(
+    val pool: SoundPool,
+    val keep: Int,
+    val delete: Int,
+    val allDelete: Int,
+    val switchMode: Int,
+    val undo: Int
+)
+
+private fun createSfxBank(context: Context): SfxBank {
+    val attrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+    val pool = SoundPool.Builder().setMaxStreams(5).setAudioAttributes(attrs).build()
+    return SfxBank(
+        pool = pool,
+        keep = pool.load(context, R.raw.keep, 1),
+        delete = pool.load(context, R.raw.delete, 1),
+        allDelete = pool.load(context, R.raw.all_delete, 1),
+        switchMode = pool.load(context, R.raw.switch_mode, 1),
+        undo = pool.load(context, R.raw.undo, 1)
+    )
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,6 +110,7 @@ class MainActivity : ComponentActivity() {
 fun EasyRemoveApp() {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_IMAGES
@@ -95,22 +124,21 @@ fun EasyRemoveApp() {
         )
     }
 
-    // --- SoundPool for instant SFX ---
-    val soundPool = remember {
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-        SoundPool.Builder().setMaxStreams(5).setAudioAttributes(attrs).build()
+    // --- Independent SoundPool for instant SFX (never tied to BGM toggle) ---
+    var sfxReloadKey by remember { mutableIntStateOf(0) }
+    val sfxBank = remember(sfxReloadKey) { createSfxBank(context) }
+
+    DisposableEffect(sfxBank) {
+        onDispose {
+            sfxBank.pool.release()
+        }
     }
-    val sfxKeep = remember { soundPool.load(context, R.raw.keep, 1) }
-    val sfxDelete = remember { soundPool.load(context, R.raw.delete, 1) }
-    val sfxAllDelete = remember { soundPool.load(context, R.raw.all_delete, 1) }
-    val sfxSwitchMode = remember { soundPool.load(context, R.raw.switch_mode, 1) }
-    val sfxUndo = remember { soundPool.load(context, R.raw.undo, 1) }
 
     fun playSfx(soundId: Int) {
-        soundPool.play(soundId, 1f, 1f, 1, 0, 1f)
+        val streamId = sfxBank.pool.play(soundId, 1f, 1f, 1, 0, 1f)
+        if (streamId == 0) {
+            sfxReloadKey += 1
+        }
     }
 
     // --- Background Music Controls + Random Indian Song ---
@@ -141,10 +169,23 @@ fun EasyRemoveApp() {
         applyBgmState()
     }
 
+    // Re-sync SFX routing after screen recording / app resume without touching BGM
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                sfxReloadKey += 1
+                applyBgmState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     DisposableEffect(Unit) {
         if (bgmEnabled) bgmPlayer?.start()
         onDispose {
-            soundPool.release()
             bgmPlayer?.release()
         }
     }
@@ -194,7 +235,7 @@ fun EasyRemoveApp() {
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            playSfx(sfxAllDelete)
+            playSfx(sfxBank.allDelete)
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             val deletedSet = pendingDelete.toSet()
             photos = photos.filterNot { it in deletedSet }
@@ -213,7 +254,7 @@ fun EasyRemoveApp() {
     }
 
     fun queueDelete(uri: Uri) {
-        playSfx(sfxDelete)
+        playSfx(sfxBank.delete)
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         if (uri !in pendingDelete) pendingDelete = pendingDelete + uri
         history = history + HistoryEntry.QueuedDelete(uri)
@@ -223,7 +264,7 @@ fun EasyRemoveApp() {
     }
 
     fun keepPhoto(uri: Uri) {
-        playSfx(sfxKeep)
+        playSfx(sfxBank.keep)
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         history = history + HistoryEntry.Kept(uri)
         currentIndex += 1
@@ -249,7 +290,7 @@ fun EasyRemoveApp() {
                 val idx = currentIndexState
                 if (idx >= list.size) return
 
-                val x = event.values[0] // positive = tilted left, negative = tilted right
+                val x = event.values[0]
                 val now = System.currentTimeMillis()
                 if (abs(x) < 2.2f) {
                     offsetX = 0f
@@ -280,7 +321,7 @@ fun EasyRemoveApp() {
 
     fun undoLast() {
         val last = history.lastOrNull() ?: return
-        playSfx(sfxUndo)
+        playSfx(sfxBank.undo)
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         history = history.dropLast(1)
         if (last is HistoryEntry.QueuedDelete) {
@@ -300,7 +341,7 @@ fun EasyRemoveApp() {
             ).intentSender
             batchDeleteLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
         } else {
-            playSfx(sfxAllDelete)
+            playSfx(sfxBank.allDelete)
             var removed = 0
             pendingDelete.forEach { uri ->
                 removed += context.contentResolver.delete(uri, null, null)
@@ -397,7 +438,7 @@ fun EasyRemoveApp() {
                         FilterChip(
                             selected = screenshotsOnly,
                             onClick = {
-                                playSfx(sfxSwitchMode)
+                                playSfx(sfxBank.switchMode)
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 screenshotsOnly = !screenshotsOnly
                             },
@@ -419,7 +460,7 @@ fun EasyRemoveApp() {
                         FilterChip(
                             selected = tiltEnabled,
                             onClick = {
-                                playSfx(sfxSwitchMode)
+                                playSfx(sfxBank.switchMode)
                                 tiltEnabled = !tiltEnabled
                                 statusText = if (tiltEnabled) "TILT ON (HOLD FLAT TO REST)" else "TILT OFF"
                             },
