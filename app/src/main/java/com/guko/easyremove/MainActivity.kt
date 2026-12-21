@@ -2,8 +2,10 @@ package com.guko.easyremove
 
 import android.Manifest
 import android.app.Activity
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.Context
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -86,14 +88,46 @@ private fun createSfxBank(context: Context): SfxBank {
         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
         .build()
     val pool = SoundPool.Builder().setMaxStreams(5).setAudioAttributes(attrs).build()
+    fun safeLoad(resId: Int): Int = runCatching { pool.load(context, resId, 1) }.getOrDefault(0)
     return SfxBank(
         pool = pool,
-        keep = pool.load(context, R.raw.keep, 1),
-        delete = pool.load(context, R.raw.delete, 1),
-        allDelete = pool.load(context, R.raw.all_delete, 1),
-        switchMode = pool.load(context, R.raw.switch_mode, 1),
-        undo = pool.load(context, R.raw.undo, 1)
+        keep = safeLoad(R.raw.keep),
+        delete = safeLoad(R.raw.delete),
+        allDelete = safeLoad(R.raw.all_delete),
+        switchMode = safeLoad(R.raw.switch_mode),
+        undo = safeLoad(R.raw.undo)
     )
+}
+
+private fun loadPhotos(context: Context, screenshotsOnly: Boolean): List<Uri> {
+    val result = mutableListOf<Uri>()
+    val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    val projection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.RELATIVE_PATH)
+    } else {
+        arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATA)
+    }
+    val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+
+    runCatching {
+        context.contentResolver.query(collection, projection, null, null, sortOrder)?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+            } else {
+                cursor.getColumnIndex(MediaStore.Images.Media.DATA)
+            }
+
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(idCol)
+                val pathHint = if (relCol >= 0) cursor.getString(relCol).orEmpty() else ""
+                if (!screenshotsOnly || pathHint.contains("Screenshot", ignoreCase = true)) {
+                    result.add(ContentUris.withAppendedId(collection, id))
+                }
+            }
+        }
+    }
+    return result
 }
 
 class MainActivity : ComponentActivity() {
@@ -123,40 +157,37 @@ fun EasyRemoveApp() {
         )
     }
 
-    // --- Independent SoundPool for instant SFX (never tied to BGM toggle) ---
     var sfxReloadKey by remember { mutableIntStateOf(0) }
     val sfxBank = remember(sfxReloadKey) { createSfxBank(context) }
 
     DisposableEffect(sfxBank) {
-        onDispose {
-            sfxBank.pool.release()
-        }
+        onDispose { runCatching { sfxBank.pool.release() } }
     }
 
     fun playSfx(soundId: Int) {
-        val streamId = sfxBank.pool.play(soundId, 1f, 1f, 1, 0, 1f)
-        if (streamId == 0) {
-            sfxReloadKey += 1
-        }
+        if (soundId == 0) return
+        val streamId = runCatching { sfxBank.pool.play(soundId, 1f, 1f, 1, 0, 1f) }.getOrDefault(0)
+        if (streamId == 0) sfxReloadKey += 1
     }
 
-    // --- Background Music Controls + Random Indian Song ---
     var bgmEnabled by remember { mutableStateOf(true) }
     var bgmVolume by remember { mutableFloatStateOf(0.25f) }
     var showVolumeSlider by remember { mutableStateOf(false) }
     var isDuckingForRandomSong by remember { mutableStateOf(false) }
 
     val bgmPlayer = remember {
-        MediaPlayer.create(context, R.raw.background_music)?.apply {
-            isLooping = true
-            setVolume(0.25f, 0.25f)
-        }
+        runCatching {
+            MediaPlayer.create(context, R.raw.background_music)?.apply {
+                isLooping = true
+                setVolume(0.25f, 0.25f)
+            }
+        }.getOrNull()
     }
 
     fun applyBgmState() {
         val player = bgmPlayer ?: return
         val effectiveVol = if (!bgmEnabled) 0f else if (isDuckingForRandomSong) bgmVolume * 0.2f else bgmVolume
-        player.setVolume(effectiveVol, effectiveVol)
+        runCatching { player.setVolume(effectiveVol, effectiveVol) }
         if (bgmEnabled && !player.isPlaying) {
             runCatching { player.start() }
         } else if (!bgmEnabled && player.isPlaying) {
@@ -168,40 +199,40 @@ fun EasyRemoveApp() {
         applyBgmState()
     }
 
-    // Re-sync SFX routing after screen recording / app resume without touching BGM
     DisposableEffect(activity) {
         val lifecycle = activity?.lifecycle ?: return@DisposableEffect onDispose {}
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                hasPermission = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
                 sfxReloadKey += 1
                 applyBgmState()
             }
         }
         lifecycle.addObserver(observer)
-        onDispose {
-            lifecycle.removeObserver(observer)
-        }
+        onDispose { lifecycle.removeObserver(observer) }
     }
 
     DisposableEffect(Unit) {
-        if (bgmEnabled) bgmPlayer?.start()
-        onDispose {
-            bgmPlayer?.release()
-        }
+        if (bgmEnabled) runCatching { bgmPlayer?.start() }
+        onDispose { runCatching { bgmPlayer?.release() } }
     }
 
     LaunchedEffect(Unit) {
         while (true) {
             val waitMs = Random.nextLong(from = 180_000L, until = 600_000L)
             delay(waitMs)
-            val randomPlayer = MediaPlayer.create(context, R.raw.indian_song)
+            val randomPlayer = runCatching { MediaPlayer.create(context, R.raw.indian_song) }.getOrNull()
             if (randomPlayer != null) {
                 isDuckingForRandomSong = true
                 randomPlayer.setOnCompletionListener { mp ->
-                    mp.release()
+                    runCatching { mp.release() }
                     isDuckingForRandomSong = false
                 }
-                randomPlayer.start()
+                val started = runCatching { randomPlayer.start() }.isSuccess
+                if (!started) {
+                    runCatching { randomPlayer.release() }
+                    isDuckingForRandomSong = false
+                }
             }
         }
     }
@@ -215,6 +246,7 @@ fun EasyRemoveApp() {
     var history by remember { mutableStateOf<List<HistoryEntry>>(emptyList()) }
     var statusText by remember { mutableStateOf("LEFT: QUEUE DELETE  |  RIGHT: KEEP") }
     var lastTiltTriggerMs by remember { mutableLongStateOf(0L) }
+    var pendingLegacyRecoverySender by remember { mutableStateOf<IntentSender?>(null) }
 
     fun reloadLibrary() {
         photos = loadPhotos(context, screenshotsOnly)
@@ -249,6 +281,17 @@ fun EasyRemoveApp() {
         offsetX = 0f
     }
 
+    val legacyRecoveryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        pendingLegacyRecoverySender = null
+        if (res.resultCode == Activity.RESULT_OK) {
+            statusText = "APPROVED — TAP DELETE QUEUED AGAIN"
+        } else {
+            statusText = "DELETE CANCELLED — QUEUE KEPT"
+        }
+    }
+
     LaunchedEffect(hasPermission, screenshotsOnly) {
         if (hasPermission) reloadLibrary()
     }
@@ -272,14 +315,14 @@ fun EasyRemoveApp() {
         statusText = "KEPT"
     }
 
-    // --- Accelerometer Tilt (optional alongside manual swipe/buttons) ---
     val currentPhotosState by rememberUpdatedState(photos)
     val currentIndexState by rememberUpdatedState(currentIndex)
     val hasPermissionState by rememberUpdatedState(hasPermission)
 
     DisposableEffect(tiltEnabled) {
         if (!tiltEnabled) return@DisposableEffect onDispose {}
-        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            ?: return@DisposableEffect onDispose {}
         val sensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
             ?: return@DisposableEffect onDispose {}
 
@@ -314,7 +357,7 @@ fun EasyRemoveApp() {
 
         sensorManager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
         onDispose {
-            sensorManager.unregisterListener(listener)
+            runCatching { sensorManager.unregisterListener(listener) }
             offsetX = 0f
         }
     }
@@ -341,17 +384,41 @@ fun EasyRemoveApp() {
             ).intentSender
             batchDeleteLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
         } else {
-            playSfx(sfxBank.allDelete)
             var removed = 0
-            pendingDelete.forEach { uri ->
-                removed += context.contentResolver.delete(uri, null, null)
+            val remaining = mutableListOf<Uri>()
+            for (uri in pendingDelete) {
+                try {
+                    removed += context.contentResolver.delete(uri, null, null)
+                } catch (secEx: SecurityException) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        secEx is RecoverableSecurityException
+                    ) {
+                        remaining.add(uri)
+                        if (pendingLegacyRecoverySender == null) {
+                            pendingLegacyRecoverySender = secEx.userAction.actionIntent.intentSender
+                        }
+                    } else {
+                        remaining.add(uri)
+                    }
+                } catch (_: Exception) {
+                    remaining.add(uri)
+                }
             }
-            val deletedSet = pendingDelete.toSet()
+
+            val deletedSet = pendingDelete.toSet() - remaining.toSet()
+            if (deletedSet.isNotEmpty()) playSfx(sfxBank.allDelete)
             photos = photos.filterNot { it in deletedSet }
-            pendingDelete = emptyList()
             history = history.filterNot { it.uri in deletedSet }
+            pendingDelete = remaining
             currentIndex = currentIndex.coerceAtMost(photos.size)
-            statusText = "DELETED $removed"
+
+            val sender = pendingLegacyRecoverySender
+            if (sender != null) {
+                statusText = "APPROVE DELETE PROMPT"
+                legacyRecoveryLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            } else {
+                statusText = "DELETED $removed"
+            }
         }
     }
 
@@ -728,86 +795,30 @@ fun EasyRemoveApp() {
                     ) {
                         Button(
                             onClick = { queueDelete(currentUri) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(50.dp)
-                                .border(1.dp, DeleteRed, RoundedCornerShape(14.dp)),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = VoidBlack,
+                                containerColor = DeleteRed.copy(alpha = 0.2f),
                                 contentColor = DeleteRed
                             ),
-                            shape = RoundedCornerShape(14.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text("QUEUE DEL", fontWeight = FontWeight.Black, fontSize = 12.sp)
+                            Text("QUEUE DELETE", fontWeight = FontWeight.Black)
                         }
+
                         Button(
                             onClick = { keepPhoto(currentUri) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(50.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = NeonGreen,
-                                contentColor = VoidBlack
+                                containerColor = DimGreen,
+                                contentColor = NeonGreen
                             ),
-                            shape = RoundedCornerShape(14.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text("KEEP", fontWeight = FontWeight.Black, fontSize = 12.sp)
+                            Text("KEEP", fontWeight = FontWeight.Black)
                         }
-                    }
-                }
-
-                if (pendingDelete.isNotEmpty()) {
-                    Button(
-                        onClick = { flushBatchDelete() },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = DeleteRed,
-                            contentColor = VoidBlack
-                        ),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Text(
-                            "DELETE ALL QUEUED (${pendingDelete.size})",
-                            fontWeight = FontWeight.Black,
-                            letterSpacing = 1.sp
-                        )
                     }
                 }
             }
         }
     }
-}
-
-private fun loadPhotos(context: Context, screenshotsOnly: Boolean): List<Uri> {
-    val list = mutableListOf<Uri>()
-    val projection = arrayOf(MediaStore.Images.Media._ID)
-    val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
-
-    val selection = if (screenshotsOnly) {
-        "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
-    } else {
-        null
-    }
-    val selectionArgs = if (screenshotsOnly) {
-        arrayOf("%Screenshots%")
-    } else {
-        null
-    }
-
-    context.contentResolver.query(
-        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-        projection,
-        selection,
-        selectionArgs,
-        sortOrder
-    )?.use { cursor ->
-        val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-        while (cursor.moveToNext()) {
-            val id = cursor.getLong(idCol)
-            list.add(ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id))
-        }
-    }
-    return list
 }
