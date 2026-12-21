@@ -52,7 +52,6 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -110,7 +109,7 @@ class MainActivity : ComponentActivity() {
 fun EasyRemoveApp() {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    val lifecycleOwner = LocalLifecycleOwner.current
+    val activity = context as? ComponentActivity
 
     val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_IMAGES
@@ -170,16 +169,17 @@ fun EasyRemoveApp() {
     }
 
     // Re-sync SFX routing after screen recording / app resume without touching BGM
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(activity) {
+        val lifecycle = activity?.lifecycle ?: return@DisposableEffect onDispose {}
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 sfxReloadKey += 1
                 applyBgmState()
             }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
+        lifecycle.addObserver(observer)
         onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
+            lifecycle.removeObserver(observer)
         }
     }
 
