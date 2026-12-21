@@ -48,6 +48,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -112,7 +113,7 @@ private fun loadPhotos(context: Context, screenshotsOnly: Boolean): List<Uri> {
     runCatching {
         context.contentResolver.query(collection, projection, null, null, sortOrder)?.use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val pathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
             } else {
                 cursor.getColumnIndex(MediaStore.Images.Media.DATA)
@@ -120,7 +121,7 @@ private fun loadPhotos(context: Context, screenshotsOnly: Boolean): List<Uri> {
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idCol)
-                val pathHint = if (relCol >= 0) cursor.getString(relCol).orEmpty() else ""
+                val pathHint = if (pathCol >= 0) cursor.getString(pathCol).orEmpty() else ""
                 if (!screenshotsOnly || pathHint.contains("Screenshot", ignoreCase = true)) {
                     result.add(ContentUris.withAppendedId(collection, id))
                 }
@@ -174,6 +175,7 @@ fun EasyRemoveApp() {
     var bgmVolume by remember { mutableFloatStateOf(0.25f) }
     var showVolumeSlider by remember { mutableStateOf(false) }
     var isDuckingForRandomSong by remember { mutableStateOf(false) }
+    var isAppInForeground by remember { mutableStateOf(true) }
 
     val bgmPlayer = remember {
         runCatching {
@@ -184,28 +186,48 @@ fun EasyRemoveApp() {
         }.getOrNull()
     }
 
+    var activeRandomPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+
     fun applyBgmState() {
         val player = bgmPlayer ?: return
-        val effectiveVol = if (!bgmEnabled) 0f else if (isDuckingForRandomSong) bgmVolume * 0.2f else bgmVolume
+        val shouldPlay = bgmEnabled && isAppInForeground
+        val effectiveVol = if (!shouldPlay) 0f else if (isDuckingForRandomSong) bgmVolume * 0.2f else bgmVolume
         runCatching { player.setVolume(effectiveVol, effectiveVol) }
-        if (bgmEnabled && !player.isPlaying) {
+        if (shouldPlay && !player.isPlaying) {
             runCatching { player.start() }
-        } else if (!bgmEnabled && player.isPlaying) {
+        } else if (!shouldPlay && player.isPlaying) {
             runCatching { player.pause() }
         }
     }
 
-    LaunchedEffect(bgmEnabled, bgmVolume, isDuckingForRandomSong) {
+    LaunchedEffect(bgmEnabled, bgmVolume, isDuckingForRandomSong, isAppInForeground) {
         applyBgmState()
     }
 
+    // Pause both BGM and random song whenever the app is minimized
     DisposableEffect(activity) {
         val lifecycle = activity?.lifecycle ?: return@DisposableEffect onDispose {}
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                hasPermission = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
-                sfxReloadKey += 1
-                applyBgmState()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isAppInForeground = true
+                    hasPermission = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+                    sfxReloadKey += 1
+                    applyBgmState()
+                    activeRandomPlayer?.let { mp ->
+                        if (bgmEnabled) runCatching { mp.start() }
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    isAppInForeground = false
+                    runCatching {
+                        if (bgmPlayer?.isPlaying == true) bgmPlayer.pause()
+                    }
+                    runCatching {
+                        if (activeRandomPlayer?.isPlaying == true) activeRandomPlayer?.pause()
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycle.addObserver(observer)
@@ -213,24 +235,30 @@ fun EasyRemoveApp() {
     }
 
     DisposableEffect(Unit) {
-        if (bgmEnabled) runCatching { bgmPlayer?.start() }
-        onDispose { runCatching { bgmPlayer?.release() } }
+        onDispose {
+            runCatching { bgmPlayer?.release() }
+            runCatching { activeRandomPlayer?.release() }
+        }
     }
 
     LaunchedEffect(Unit) {
         while (true) {
             val waitMs = Random.nextLong(from = 180_000L, until = 600_000L)
             delay(waitMs)
+            if (!isAppInForeground || !bgmEnabled) continue
             val randomPlayer = runCatching { MediaPlayer.create(context, R.raw.indian_song) }.getOrNull()
             if (randomPlayer != null) {
+                activeRandomPlayer = randomPlayer
                 isDuckingForRandomSong = true
                 randomPlayer.setOnCompletionListener { mp ->
                     runCatching { mp.release() }
+                    if (activeRandomPlayer == mp) activeRandomPlayer = null
                     isDuckingForRandomSong = false
                 }
                 val started = runCatching { randomPlayer.start() }.isSuccess
                 if (!started) {
                     runCatching { randomPlayer.release() }
+                    activeRandomPlayer = null
                     isDuckingForRandomSong = false
                 }
             }
@@ -443,31 +471,33 @@ fun EasyRemoveApp() {
         modifier = Modifier
             .fillMaxSize()
             .background(VoidBlack)
-            .padding(20.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Header row: Title + Counter + Undo (prevents vertical wrapping)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 12.dp),
+                        .padding(top = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "EASYREMOVE",
                         color = NeonGreen,
-                        fontSize = 24.sp,
+                        fontSize = 21.sp,
                         fontWeight = FontWeight.Black,
-                        letterSpacing = 2.sp
+                        letterSpacing = 1.5.sp,
+                        maxLines = 1
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         if (pendingDelete.isNotEmpty()) {
                             Box(
@@ -475,33 +505,54 @@ fun EasyRemoveApp() {
                                     .clip(CircleShape)
                                     .background(DeleteRed.copy(alpha = 0.2f))
                                     .border(1.dp, DeleteRed, CircleShape)
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
                             ) {
                                 Text(
                                     text = "Q:${pendingDelete.size}",
                                     color = DeleteRed,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Black
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Black,
+                                    maxLines = 1
                                 )
                             }
                         }
                         Text(
                             text = if (photos.isNotEmpty() && currentIndex < photos.size) {
-                                "${currentIndex + 1} / ${photos.size}"
-                            } else "0 / ${photos.size}",
+                                "${currentIndex + 1}/${photos.size}"
+                            } else "0/${photos.size}",
                             color = NeonGreen.copy(alpha = 0.8f),
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
                         )
+                        TextButton(
+                            onClick = { undoLast() },
+                            enabled = history.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Text(
+                                text = "UNDO",
+                                color = if (history.isNotEmpty()) NeonGreen else NeonGreen.copy(alpha = 0.3f),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
 
+                // Controls row: Mode + Tilt + Audio buttons (fits cleanly on narrow phones)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         FilterChip(
                             selected = screenshotsOnly,
                             onClick = {
@@ -512,8 +563,10 @@ fun EasyRemoveApp() {
                             label = {
                                 Text(
                                     if (screenshotsOnly) "SCREENSHOTS" else "ALL",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             },
                             colors = FilterChipDefaults.filterChipColors(
@@ -529,13 +582,14 @@ fun EasyRemoveApp() {
                             onClick = {
                                 playSfx(sfxBank.switchMode)
                                 tiltEnabled = !tiltEnabled
-                                statusText = if (tiltEnabled) "TILT ON (HOLD FLAT TO REST)" else "TILT OFF"
+                                statusText = if (tiltEnabled) "TILT ON" else "TILT OFF"
                             },
                             label = {
                                 Text(
                                     if (tiltEnabled) "TILT ON" else "TILT OFF",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
                                 )
                             },
                             colors = FilterChipDefaults.filterChipColors(
@@ -560,12 +614,12 @@ fun EasyRemoveApp() {
                                 containerColor = if (bgmEnabled) DimGreen else CardBlack,
                                 contentColor = if (bgmEnabled) NeonGreen else NeonGreen.copy(alpha = 0.4f)
                             ),
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Text(
                                 text = if (bgmEnabled) "♪" else "×",
                                 fontWeight = FontWeight.Black,
-                                fontSize = 15.sp
+                                fontSize = 14.sp
                             )
                         }
 
@@ -575,23 +629,13 @@ fun EasyRemoveApp() {
                                 containerColor = if (showVolumeSlider) NeonGreen.copy(alpha = 0.22f) else CardBlack,
                                 contentColor = NeonGreen
                             ),
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Text(
                                 text = "${(bgmVolume * 100).roundToInt()}%",
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 10.sp
-                            )
-                        }
-
-                        TextButton(
-                            onClick = { undoLast() },
-                            enabled = history.isNotEmpty()
-                        ) {
-                            Text(
-                                "UNDO",
-                                color = if (history.isNotEmpty()) NeonGreen else NeonGreen.copy(alpha = 0.3f),
-                                fontWeight = FontWeight.Bold
+                                fontSize = 9.sp,
+                                maxLines = 1
                             )
                         }
                     }
@@ -639,7 +683,7 @@ fun EasyRemoveApp() {
                     Text(
                         text = "GRANT PHOTO ACCESS TO START CLEANING",
                         color = NeonGreen,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Button(
@@ -699,13 +743,13 @@ fun EasyRemoveApp() {
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .padding(vertical = 16.dp),
+                        .padding(vertical = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 4.dp, vertical = 8.dp)
+                            .padding(horizontal = 4.dp, vertical = 6.dp)
                             .alpha(glowAlpha)
                             .blur(34.dp)
                             .background(
@@ -753,7 +797,7 @@ fun EasyRemoveApp() {
                             Text(
                                 text = "QUEUE DELETE",
                                 color = DeleteRed,
-                                fontSize = 26.sp,
+                                fontSize = 24.sp,
                                 fontWeight = FontWeight.Black,
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
@@ -763,7 +807,7 @@ fun EasyRemoveApp() {
                             Text(
                                 text = "KEEP",
                                 color = NeonGreen,
-                                fontSize = 30.sp,
+                                fontSize = 28.sp,
                                 fontWeight = FontWeight.Black,
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
@@ -776,22 +820,45 @@ fun EasyRemoveApp() {
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.padding(bottom = 8.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(bottom = 6.dp)
             ) {
                 Text(
                     text = statusText,
                     color = NeonGreen.copy(alpha = 0.75f),
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp
+                    letterSpacing = 1.sp,
+                    maxLines = 1
                 )
+
+                // Always show DELETE QUEUED button whenever at least 1 photo is queued
+                if (hasPermission && currentIndex < photos.size && pendingDelete.isNotEmpty()) {
+                    Button(
+                        onClick = { flushBatchDelete() },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DeleteRed,
+                            contentColor = VoidBlack
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                    ) {
+                        Text(
+                            text = "DELETE QUEUED (${pendingDelete.size})",
+                            fontWeight = FontWeight.Black,
+                            fontSize = 13.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
 
                 if (hasPermission && currentIndex < photos.size) {
                     val currentUri = photos[currentIndex]
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(
                             onClick = { queueDelete(currentUri) },
@@ -800,9 +867,17 @@ fun EasyRemoveApp() {
                                 contentColor = DeleteRed
                             ),
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
                         ) {
-                            Text("QUEUE DELETE", fontWeight = FontWeight.Black)
+                            Text(
+                                text = "QUEUE DELETE",
+                                fontWeight = FontWeight.Black,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
 
                         Button(
@@ -812,9 +887,17 @@ fun EasyRemoveApp() {
                                 contentColor = NeonGreen
                             ),
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
                         ) {
-                            Text("KEEP", fontWeight = FontWeight.Black)
+                            Text(
+                                text = "KEEP",
+                                fontWeight = FontWeight.Black,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }
