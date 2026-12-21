@@ -43,6 +43,12 @@ private val NeonGreen = Color(0xFF39FF14)
 private val DimGreen = Color(0xFF1A3A15)
 private val DeleteRed = Color(0xFFFF2A55)
 
+private sealed interface HistoryEntry {
+    val uri: Uri
+    data class Kept(override val uri: Uri) : HistoryEntry
+    data class QueuedDelete(override val uri: Uri) : HistoryEntry
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,58 +73,102 @@ fun EasyRemoveApp() {
         )
     }
 
+    var screenshotsOnly by remember { mutableStateOf(true) }
     var photos by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var currentIndex by remember { mutableIntStateOf(0) }
     var offsetX by remember { mutableFloatStateOf(0f) }
-    var statusText by remember { mutableStateOf("SWIPE LEFT: DELETE  |  SWIPE RIGHT: KEEP") }
+    var pendingDelete by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var history by remember { mutableStateOf<List<HistoryEntry>>(emptyList()) }
+    var statusText by remember { mutableStateOf("LEFT: QUEUE DELETE  |  RIGHT: KEEP") }
+
+    fun reloadLibrary() {
+        photos = loadPhotos(context, screenshotsOnly)
+        currentIndex = 0
+        offsetX = 0f
+        pendingDelete = emptyList()
+        history = emptyList()
+    }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasPermission = granted
         if (granted) {
-            photos = loadPhotos(context)
-            currentIndex = 0
+            reloadLibrary()
         }
     }
 
-    val deleteLauncher = rememberLauncherForActivityResult(
+    val batchDeleteLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            statusText = "DELETED"
+            val deletedSet = pendingDelete.toSet()
+            photos = photos.filterNot { it in deletedSet }
+            pendingDelete = emptyList()
+            history = history.filterNot { it.uri in deletedSet }
+            currentIndex = currentIndex.coerceAtMost(photos.size)
+            statusText = "BATCH DELETED"
         } else {
-            statusText = "DELETE CANCELLED"
+            // Keep pendingDelete intact and do not skip any photo.
+            statusText = "DELETE CANCELLED — QUEUE KEPT"
         }
-        currentIndex += 1
         offsetX = 0f
     }
 
-    LaunchedEffect(hasPermission) {
-        if (hasPermission && photos.isEmpty()) {
-            photos = loadPhotos(context)
+    LaunchedEffect(hasPermission, screenshotsOnly) {
+        if (hasPermission) {
+            reloadLibrary()
         }
     }
 
-    fun triggerDelete(uri: Uri) {
+    fun queueDelete(uri: Uri) {
+        if (uri !in pendingDelete) {
+            pendingDelete = pendingDelete + uri
+        }
+        history = history + HistoryEntry.QueuedDelete(uri)
+        currentIndex += 1
+        offsetX = 0f
+        statusText = "QUEUED (${pendingDelete.size})"
+    }
+
+    fun keepPhoto(uri: Uri) {
+        history = history + HistoryEntry.Kept(uri)
+        currentIndex += 1
+        offsetX = 0f
+        statusText = "KEPT"
+    }
+
+    fun undoLast() {
+        val last = history.lastOrNull() ?: return
+        history = history.dropLast(1)
+        if (last is HistoryEntry.QueuedDelete) {
+            pendingDelete = pendingDelete.filterNot { it == last.uri }
+        }
+        currentIndex = (currentIndex - 1).coerceAtLeast(0)
+        offsetX = 0f
+        statusText = "UNDONE"
+    }
+
+    fun flushBatchDelete() {
+        if (pendingDelete.isEmpty()) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val intentSender = MediaStore.createDeleteRequest(
                 context.contentResolver,
-                listOf(uri)
+                pendingDelete
             ).intentSender
-            deleteLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+            batchDeleteLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
         } else {
-            context.contentResolver.delete(uri, null, null)
-            statusText = "DELETED"
-            currentIndex += 1
-            offsetX = 0f
+            var removed = 0
+            pendingDelete.forEach { uri ->
+                removed += context.contentResolver.delete(uri, null, null)
+            }
+            val deletedSet = pendingDelete.toSet()
+            photos = photos.filterNot { it in deletedSet }
+            pendingDelete = emptyList()
+            history = history.filterNot { it.uri in deletedSet }
+            currentIndex = currentIndex.coerceAtMost(photos.size)
+            statusText = "DELETED $removed"
         }
-    }
-
-    fun triggerKeep() {
-        statusText = "KEPT"
-        currentIndex += 1
-        offsetX = 0f
     }
 
     Box(
@@ -132,32 +182,67 @@ fun EasyRemoveApp() {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Top bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "EASYREMOVE",
-                    color = NeonGreen,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Black,
-                    letterSpacing = 2.sp
-                )
-                Text(
-                    text = if (photos.isNotEmpty() && currentIndex < photos.size) {
-                        "${currentIndex + 1} / ${photos.size}"
-                    } else "0 / 0",
-                    color = NeonGreen.copy(alpha = 0.8f),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "EASYREMOVE",
+                        color = NeonGreen,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 2.sp
+                    )
+                    Text(
+                        text = if (photos.isNotEmpty() && currentIndex < photos.size) {
+                            "${currentIndex + 1} / ${photos.size}"
+                        } else "0 / ${photos.size}",
+                        color = NeonGreen.copy(alpha = 0.8f),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = screenshotsOnly,
+                        onClick = { screenshotsOnly = !screenshotsOnly },
+                        label = {
+                            Text(
+                                if (screenshotsOnly) "SCREENSHOTS ONLY" else "ALL PHOTOS",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = DimGreen,
+                            selectedLabelColor = NeonGreen,
+                            containerColor = CardBlack,
+                            labelColor = NeonGreen.copy(alpha = 0.7f)
+                        )
+                    )
+
+                    TextButton(
+                        onClick = { undoLast() },
+                        enabled = history.isNotEmpty()
+                    ) {
+                        Text(
+                            "UNDO",
+                            color = if (history.isNotEmpty()) NeonGreen else NeonGreen.copy(alpha = 0.3f),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
 
-            // Center content
             if (!hasPermission) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -186,24 +271,32 @@ fun EasyRemoveApp() {
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = if (photos.isEmpty()) "NO PHOTOS FOUND" else "ALL CLEANED!",
+                        text = if (photos.isEmpty()) "NO PHOTOS FOUND" else "REVIEW DONE!",
                         color = NeonGreen,
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Black
                     )
+                    if (pendingDelete.isNotEmpty()) {
+                        Button(
+                            onClick = { flushBatchDelete() },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = DeleteRed,
+                                contentColor = VoidBlack
+                            ),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("DELETE QUEUED (${pendingDelete.size})", fontWeight = FontWeight.Black)
+                        }
+                    }
                     Button(
-                        onClick = {
-                            photos = loadPhotos(context)
-                            currentIndex = 0
-                            offsetX = 0f
-                        },
+                        onClick = { reloadLibrary() },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = DimGreen,
                             contentColor = NeonGreen
                         ),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Text("RELOAD PHOTOS", fontWeight = FontWeight.Bold)
+                        Text("RELOAD", fontWeight = FontWeight.Bold)
                     }
                 }
             } else {
@@ -218,7 +311,7 @@ fun EasyRemoveApp() {
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .padding(vertical = 20.dp),
+                        .padding(vertical = 16.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Box(
@@ -233,8 +326,8 @@ fun EasyRemoveApp() {
                                 detectHorizontalDragGestures(
                                     onDragEnd = {
                                         when {
-                                            offsetX < -220f -> triggerDelete(currentUri)
-                                            offsetX > 220f -> triggerKeep()
+                                            offsetX < -220f -> queueDelete(currentUri)
+                                            offsetX > 220f -> keepPhoto(currentUri)
                                             else -> offsetX = 0f
                                         }
                                     },
@@ -255,53 +348,53 @@ fun EasyRemoveApp() {
 
                         if (offsetX < -100f) {
                             Text(
-                                text = "DELETE",
+                                text = "QUEUE DELETE",
                                 color = DeleteRed,
-                                fontSize = 32.sp,
+                                fontSize = 26.sp,
                                 fontWeight = FontWeight.Black,
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .padding(24.dp)
+                                    .padding(20.dp)
                             )
                         } else if (offsetX > 100f) {
                             Text(
                                 text = "KEEP",
                                 color = NeonGreen,
-                                fontSize = 32.sp,
+                                fontSize = 30.sp,
                                 fontWeight = FontWeight.Black,
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
-                                    .padding(24.dp)
+                                    .padding(20.dp)
                             )
                         }
                     }
                 }
             }
 
-            // Bottom controls
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.padding(bottom = 12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(bottom = 8.dp)
             ) {
                 Text(
                     text = statusText,
-                    color = NeonGreen.copy(alpha = 0.7f),
+                    color = NeonGreen.copy(alpha = 0.75f),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.sp
                 )
+
                 if (hasPermission && currentIndex < photos.size) {
                     val currentUri = photos[currentIndex]
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Button(
-                            onClick = { triggerDelete(currentUri) },
+                            onClick = { queueDelete(currentUri) },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(54.dp)
+                                .height(50.dp)
                                 .border(1.dp, DeleteRed, RoundedCornerShape(14.dp)),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = VoidBlack,
@@ -309,21 +402,41 @@ fun EasyRemoveApp() {
                             ),
                             shape = RoundedCornerShape(14.dp)
                         ) {
-                            Text("DELETE", fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                            Text("QUEUE DEL", fontWeight = FontWeight.Black, fontSize = 12.sp)
                         }
                         Button(
-                            onClick = { triggerKeep() },
+                            onClick = { keepPhoto(currentUri) },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(54.dp),
+                                .height(50.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = NeonGreen,
                                 contentColor = VoidBlack
                             ),
                             shape = RoundedCornerShape(14.dp)
                         ) {
-                            Text("KEEP", fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                            Text("KEEP", fontWeight = FontWeight.Black, fontSize = 12.sp)
                         }
+                    }
+                }
+
+                if (pendingDelete.isNotEmpty()) {
+                    Button(
+                        onClick = { flushBatchDelete() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DeleteRed,
+                            contentColor = VoidBlack
+                        ),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text(
+                            "DELETE ALL QUEUED (${pendingDelete.size})",
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 1.sp
+                        )
                     }
                 }
             }
@@ -331,16 +444,27 @@ fun EasyRemoveApp() {
     }
 }
 
-private fun loadPhotos(context: Context): List<Uri> {
+private fun loadPhotos(context: Context, screenshotsOnly: Boolean): List<Uri> {
     val list = mutableListOf<Uri>()
     val projection = arrayOf(MediaStore.Images.Media._ID)
     val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
 
+    val selection = if (screenshotsOnly) {
+        "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+    } else {
+        null
+    }
+    val selectionArgs = if (screenshotsOnly) {
+        arrayOf("%Screenshots%")
+    } else {
+        null
+    }
+
     context.contentResolver.query(
         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
         projection,
-        null,
-        null,
+        selection,
+        selectionArgs,
         sortOrder
     )?.use { cursor ->
         val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
