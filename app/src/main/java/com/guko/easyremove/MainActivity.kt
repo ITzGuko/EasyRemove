@@ -11,10 +11,12 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Color as AndroidColor
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Typeface
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -44,12 +46,16 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -63,6 +69,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -87,6 +94,15 @@ import kotlin.random.Random
 
 private enum class AppMode { CLEANER, EDITOR }
 
+private enum class PhotoFilter(val label: String) {
+    NONE("NONE"),
+    BW("B&W"),
+    SEPIA("SEPIA"),
+    WARM("WARM"),
+    COOL("COOL"),
+    INVERT("INVERT")
+}
+
 private data class AppTheme(
     val name: String,
     val bg: Color,
@@ -98,60 +114,12 @@ private data class AppTheme(
 )
 
 private val AppThemes = listOf(
-    AppTheme(
-        name = "CYBER",
-        bg = Color(0xFF050705),
-        card = Color(0xFF0D120D),
-        accent = Color(0xFF39FF14),
-        dimAccent = Color(0xFF1A3A15),
-        delete = Color(0xFFFF2A55),
-        amber = Color(0xFFFFB800)
-    ),
-    AppTheme(
-        name = "CHERRY",
-        bg = Color(0xFF110508),
-        card = Color(0xFF1E0B11),
-        accent = Color(0xFFFF5C8A),
-        dimAccent = Color(0xFF471625),
-        delete = Color(0xFFFF2A55),
-        amber = Color(0xFFFFB3C6)
-    ),
-    AppTheme(
-        name = "CRIMSON",
-        bg = Color(0xFF0D0304),
-        card = Color(0xFF1B0709),
-        accent = Color(0xFFFF2E4C),
-        dimAccent = Color(0xFF4A0E16),
-        delete = Color(0xFFFF758F),
-        amber = Color(0xFFFF9E00)
-    ),
-    AppTheme(
-        name = "BLUE",
-        bg = Color(0xFF050912),
-        card = Color(0xFF0B1424),
-        accent = Color(0xFF38BDF8),
-        dimAccent = Color(0xFF12304D),
-        delete = Color(0xFFFF4D6D),
-        amber = Color(0xFFFBBF24)
-    ),
-    AppTheme(
-        name = "AMBER",
-        bg = Color(0xFF0E0B07),
-        card = Color(0xFF19130C),
-        accent = Color(0xFFFFB800),
-        dimAccent = Color(0xFF3D2C0A),
-        delete = Color(0xFFFF453A),
-        amber = Color(0xFFFF9F0A)
-    ),
-    AppTheme(
-        name = "MONO",
-        bg = Color(0xFF000000),
-        card = Color(0xFF121212),
-        accent = Color(0xFFF4F4F5),
-        dimAccent = Color(0xFF27272A),
-        delete = Color(0xFFEF4444),
-        amber = Color(0xFFE4E4E7)
-    )
+    AppTheme("CYBER", Color(0xFF050705), Color(0xFF0D120D), Color(0xFF39FF14), Color(0xFF1A3A15), Color(0xFFFF2A55), Color(0xFFFFB800)),
+    AppTheme("CHERRY", Color(0xFF110508), Color(0xFF1E0B11), Color(0xFFFF5C8A), Color(0xFF471625), Color(0xFFFF2A55), Color(0xFFFFB3C6)),
+    AppTheme("CRIMSON", Color(0xFF0D0304), Color(0xFF1B0709), Color(0xFFFF2E4C), Color(0xFF4A0E16), Color(0xFFFF758F), Color(0xFFFF9E00)),
+    AppTheme("BLUE", Color(0xFF050912), Color(0xFF0B1424), Color(0xFF38BDF8), Color(0xFF12304D), Color(0xFFFF4D6D), Color(0xFFFBBF24)),
+    AppTheme("AMBER", Color(0xFF0E0B07), Color(0xFF19130C), Color(0xFFFFB800), Color(0xFF3D2C0A), Color(0xFFFF453A), Color(0xFFFF9F0A)),
+    AppTheme("MONO", Color(0xFF000000), Color(0xFF121212), Color(0xFFF4F4F5), Color(0xFF27272A), Color(0xFFEF4444), Color(0xFFE4E4E7))
 )
 
 private data class BgParticle(
@@ -212,7 +180,6 @@ private fun loadPhotos(context: Context, screenshotsOnly: Boolean): List<Uri> {
             } else {
                 cursor.getColumnIndex(MediaStore.Images.Media.DATA)
             }
-
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idCol)
                 val pathHint = if (pathCol >= 0) cursor.getString(pathCol).orEmpty() else ""
@@ -225,17 +192,89 @@ private fun loadPhotos(context: Context, screenshotsOnly: Boolean): List<Uri> {
     return result
 }
 
+private fun buildColorMatrix(
+    brightness: Float,
+    contrast: Float,
+    saturation: Float,
+    filter: PhotoFilter
+): ColorMatrix {
+    val combined = ColorMatrix()
+
+    // 1. Saturation
+    val satMatrix = ColorMatrix().apply { setSaturation(saturation.coerceIn(0f, 2f)) }
+    combined.postConcat(satMatrix)
+
+    // 2. Contrast + Brightness
+    val scale = contrast.coerceIn(0.5f, 2f)
+    val translate = (-0.5f * scale + 0.5f) * 255f + (brightness * 255f)
+    val cbMatrix = ColorMatrix(
+        floatArrayOf(
+            scale, 0f, 0f, 0f, translate,
+            0f, scale, 0f, 0f, translate,
+            0f, 0f, scale, 0f, translate,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+    combined.postConcat(cbMatrix)
+
+    // 3. Preset filter
+    val filterMatrix: ColorMatrix? = when (filter) {
+        PhotoFilter.NONE -> null
+        PhotoFilter.BW -> ColorMatrix().apply { setSaturation(0f) }
+        PhotoFilter.SEPIA -> ColorMatrix(
+            floatArrayOf(
+                0.393f, 0.769f, 0.189f, 0f, 0f,
+                0.349f, 0.686f, 0.168f, 0f, 0f,
+                0.272f, 0.534f, 0.131f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+        PhotoFilter.WARM -> ColorMatrix(
+            floatArrayOf(
+                1.12f, 0f, 0f, 0f, 10f,
+                0f, 1.02f, 0f, 0f, 4f,
+                0f, 0f, 0.88f, 0f, -8f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+        PhotoFilter.COOL -> ColorMatrix(
+            floatArrayOf(
+                0.90f, 0f, 0f, 0f, -6f,
+                0f, 1.02f, 0f, 0f, 4f,
+                0f, 0f, 1.16f, 0f, 12f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+        PhotoFilter.INVERT -> ColorMatrix(
+            floatArrayOf(
+                -1f, 0f, 0f, 0f, 255f,
+                0f, -1f, 0f, 0f, 255f,
+                0f, 0f, -1f, 0f, 255f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    }
+    if (filterMatrix != null) combined.postConcat(filterMatrix)
+    return combined
+}
+
 private fun renderEditedBitmap(
     context: Context,
     uri: Uri,
     rotationDeg: Int,
     brightness: Float,
-    cropZoom: Float
+    contrast: Float,
+    saturation: Float,
+    filter: PhotoFilter,
+    cropZoom: Float,
+    overlayText: String,
+    overlayColorArgb: Int,
+    overlayYFrac: Float
 ): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, bounds) }
     val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-    val sample = (maxDim / 1600).coerceAtLeast(1)
+    val sample = (maxDim / 1400).coerceAtLeast(1)
 
     val decoded = context.contentResolver.openInputStream(uri)?.use { input ->
         BitmapFactory.decodeStream(input, BitmapFactory.Options().apply { inSampleSize = sample })
@@ -259,17 +298,32 @@ private fun renderEditedBitmap(
 
     val out = Bitmap.createBitmap(cropped.width, cropped.height, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(out)
-    val delta = brightness * 255f
-    val cm = ColorMatrix(
-        floatArrayOf(
-            1f, 0f, 0f, 0f, delta,
-            0f, 1f, 0f, 0f, delta,
-            0f, 0f, 1f, 0f, delta,
-            0f, 0f, 0f, 1f, 0f
-        )
-    )
+    val cm = buildColorMatrix(brightness, contrast, saturation, filter)
     canvas.drawBitmap(cropped, 0f, 0f, Paint().apply { colorFilter = ColorMatrixColorFilter(cm) })
     cropped.recycle()
+
+    val trimmed = overlayText.trim()
+    if (trimmed.isNotEmpty()) {
+        val textSizePx = (out.width * 0.085f).coerceIn(28f, 120f)
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (overlayColorArgb == AndroidColor.BLACK) AndroidColor.WHITE else AndroidColor.BLACK
+            textAlign = Paint.Align.CENTER
+            textSize = textSizePx
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            style = Paint.Style.STROKE
+            strokeWidth = (textSizePx * 0.12f).coerceAtLeast(3f)
+        }
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = overlayColorArgb
+            textAlign = Paint.Align.CENTER
+            textSize = textSizePx
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val xPos = out.width / 2f
+        val yPos = (out.height * overlayYFrac.coerceIn(0.12f, 0.92f))
+        canvas.drawText(trimmed, xPos, yPos, strokePaint)
+        canvas.drawText(trimmed, xPos, yPos, fillPaint)
+    }
     return out
 }
 
@@ -459,15 +513,37 @@ fun EasyRemoveApp() {
     var statusText by remember { mutableStateOf("LEFT: QUEUE DELETE  |  RIGHT: KEEP") }
     var pendingLegacyRecoverySender by remember { mutableStateOf<IntentSender?>(null) }
 
-    // Editor state
+    // Expanded Editor state
     var editorUri by remember { mutableStateOf<Uri?>(null) }
     var editorRotation by remember { mutableIntStateOf(0) }
     var editorBrightness by remember { mutableFloatStateOf(0f) }
+    var editorContrast by remember { mutableFloatStateOf(1f) }
+    var editorSaturation by remember { mutableFloatStateOf(1f) }
+    var editorFilter by remember { mutableStateOf(PhotoFilter.NONE) }
     var editorZoom by remember { mutableFloatStateOf(1f) }
+    var editorText by remember { mutableStateOf("") }
+    var editorTextColorIndex by remember { mutableIntStateOf(0) }
+    var editorTextY by remember { mutableFloatStateOf(0.82f) }
     var editorPreview by remember { mutableStateOf<Bitmap?>(null) }
     var isSavingEdit by remember { mutableStateOf(false) }
 
-    // Lighter wrist-friendly tilt settings
+    val textColors = listOf(Color.White, Color.Black, theme.accent, Color(0xFFFF2A55), Color(0xFFFFB800))
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            editorUri = uri
+            editorRotation = 0
+            editorBrightness = 0f
+            editorContrast = 1f
+            editorSaturation = 1f
+            editorFilter = PhotoFilter.NONE
+            editorZoom = 1f
+            editorText = ""
+            editorTextY = 0.82f
+        }
+    }
+
+    // Soft wrist-friendly tilt settings
     var tiltHoldProgress by remember { mutableFloatStateOf(0f) }
     var tiltHoldDir by remember { mutableIntStateOf(0) }
     var tiltHoldStartMs by remember { mutableLongStateOf(0L) }
@@ -523,11 +599,20 @@ fun EasyRemoveApp() {
         if (hasPermission) reloadLibrary()
     }
 
-    LaunchedEffect(editorUri, editorRotation, editorBrightness, editorZoom, mode) {
+    LaunchedEffect(
+        editorUri, editorRotation, editorBrightness, editorContrast,
+        editorSaturation, editorFilter, editorZoom, editorText,
+        editorTextColorIndex, editorTextY, mode
+    ) {
         val target = editorUri ?: return@LaunchedEffect
         if (mode != AppMode.EDITOR) return@LaunchedEffect
+        val colorArgb = textColors.getOrElse(editorTextColorIndex) { Color.White }.toArgb()
         editorPreview = withContext(Dispatchers.Default) {
-            renderEditedBitmap(context, target, editorRotation, editorBrightness, editorZoom)
+            renderEditedBitmap(
+                context, target, editorRotation, editorBrightness,
+                editorContrast, editorSaturation, editorFilter,
+                editorZoom, editorText, colorArgb, editorTextY
+            )
         }
     }
 
@@ -625,7 +710,6 @@ fun EasyRemoveApp() {
                     if (targetDir == -1) queueDelete(uri) else keepPhoto(uri)
                 }
             }
-
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
         }
 
@@ -716,14 +800,8 @@ fun EasyRemoveApp() {
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            ModalDrawerSheet(
-                drawerContainerColor = theme.card,
-                drawerContentColor = theme.accent
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+            ModalDrawerSheet(drawerContainerColor = theme.card, drawerContentColor = theme.accent) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("EASYREMOVE", fontSize = 20.sp, fontWeight = FontWeight.Black, color = theme.accent)
                     Text("MODES", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = theme.accent.copy(alpha = 0.65f))
                     NavigationDrawerItem(
@@ -735,7 +813,7 @@ fun EasyRemoveApp() {
                         }
                     )
                     NavigationDrawerItem(
-                        label = { Text("Basic Photo Editor", fontWeight = FontWeight.Bold) },
+                        label = { Text("Photo Editor", fontWeight = FontWeight.Bold) },
                         selected = mode == AppMode.EDITOR,
                         onClick = {
                             if (editorUri == null) editorUri = photos.getOrNull(currentIndex) ?: photos.firstOrNull()
@@ -760,12 +838,7 @@ fun EasyRemoveApp() {
             }
         }
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(theme.bg)
-        ) {
-            // Subtle drifting background particles
+        Box(modifier = Modifier.fillMaxSize().background(theme.bg)) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val tick = particleTick
                 for (p in particles) {
@@ -779,25 +852,18 @@ fun EasyRemoveApp() {
             }
 
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            IconButton(
-                                onClick = { scope.launch { drawerState.open() } },
-                                modifier = Modifier.size(36.dp)
-                            ) {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }, modifier = Modifier.size(36.dp)) {
                                 Text("☰", color = theme.accent, fontSize = 18.sp, fontWeight = FontWeight.Black)
                             }
                             Text(
@@ -811,10 +877,7 @@ fun EasyRemoveApp() {
                         }
 
                         if (mode == AppMode.CLEANER) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 if (pendingDelete.isNotEmpty()) {
                                     Box(
                                         modifier = Modifier
@@ -846,6 +909,18 @@ fun EasyRemoveApp() {
                                         softWrap = false
                                     )
                                 }
+                            }
+                        } else {
+                            FilledTonalButton(
+                                onClick = { photoPickerLauncher.launch("image/*") },
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = theme.dimAccent,
+                                    contentColor = theme.accent
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Text("PICK PHOTO", fontSize = 11.sp, fontWeight = FontWeight.Black)
                             }
                         }
                     }
@@ -962,7 +1037,7 @@ fun EasyRemoveApp() {
                     }
                 }
 
-                if (!hasPermission) {
+                if (!hasPermission && mode == AppMode.CLEANER) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text("GRANT PHOTO ACCESS TO START", color = theme.accent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                         Button(
@@ -973,7 +1048,7 @@ fun EasyRemoveApp() {
                     }
                 } else if (mode == AppMode.EDITOR) {
                     Column(
-                        modifier = Modifier.fillMaxSize().padding(top = 8.dp),
+                        modifier = Modifier.fillMaxSize().padding(top = 6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -988,43 +1063,154 @@ fun EasyRemoveApp() {
                         ) {
                             val bmp = editorPreview
                             if (bmp != null) {
-                                androidx.compose.foundation.Image(
+                                Image(
                                     bitmap = bmp.asImageBitmap(),
                                     contentDescription = "Edited photo",
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {
-                                Text("NO PHOTO SELECTED", color = theme.accent.copy(alpha = 0.7f))
+                                Text("TAP 'PICK PHOTO' TO START", color = theme.accent.copy(alpha = 0.7f), fontWeight = FontWeight.Bold)
                             }
                         }
 
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
-                            Text("BRIGHTNESS: ${(editorBrightness * 100).roundToInt()}%", color = theme.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            Slider(
-                                value = editorBrightness,
-                                onValueChange = { editorBrightness = it },
-                                valueRange = -0.5f..0.5f,
-                                colors = SliderDefaults.colors(thumbColor = theme.accent, activeTrackColor = theme.accent)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 285.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(top = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            // Filter Chips
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                PhotoFilter.entries.forEach { f ->
+                                    FilterChip(
+                                        selected = editorFilter == f,
+                                        onClick = { editorFilter = f },
+                                        label = { Text(f.label, fontSize = 10.sp, fontWeight = FontWeight.Bold) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = theme.dimAccent,
+                                            selectedLabelColor = theme.accent,
+                                            containerColor = theme.card,
+                                            labelColor = theme.accent.copy(alpha = 0.7f)
+                                        )
+                                    )
+                                }
+                            }
+
+                            Text("BRIGHTNESS ${(editorBrightness * 100).roundToInt()}%  |  CONTRAST ${(editorContrast * 100).roundToInt()}%", color = theme.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Slider(
+                                    value = editorBrightness,
+                                    onValueChange = { editorBrightness = it },
+                                    valueRange = -0.5f..0.5f,
+                                    colors = SliderDefaults.colors(thumbColor = theme.accent, activeTrackColor = theme.accent),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Slider(
+                                    value = editorContrast,
+                                    onValueChange = { editorContrast = it },
+                                    valueRange = 0.5f..2.0f,
+                                    colors = SliderDefaults.colors(thumbColor = theme.accent, activeTrackColor = theme.accent),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            Text("SATURATION ${(editorSaturation * 100).roundToInt()}%  |  ZOOM ${String.format("%.1fx", editorZoom)}", color = theme.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Slider(
+                                    value = editorSaturation,
+                                    onValueChange = { editorSaturation = it },
+                                    valueRange = 0f..2.0f,
+                                    colors = SliderDefaults.colors(thumbColor = theme.accent, activeTrackColor = theme.accent),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Slider(
+                                    value = editorZoom,
+                                    onValueChange = { editorZoom = it },
+                                    valueRange = 1f..2f,
+                                    colors = SliderDefaults.colors(thumbColor = theme.accent, activeTrackColor = theme.accent),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            // Basic Text Overlay
+                            OutlinedTextField(
+                                value = editorText,
+                                onValueChange = { editorText = it },
+                                placeholder = { Text("Add caption text...", fontSize = 12.sp, color = theme.accent.copy(alpha = 0.5f)) },
+                                singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = theme.accent,
+                                    unfocusedTextColor = theme.accent,
+                                    focusedBorderColor = theme.accent,
+                                    unfocusedBorderColor = theme.accent.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
                             )
-                            Text("CROP ZOOM: ${String.format("%.1fx", editorZoom)}", color = theme.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            Slider(
-                                value = editorZoom,
-                                onValueChange = { editorZoom = it },
-                                valueRange = 1f..2f,
-                                colors = SliderDefaults.colors(thumbColor = theme.accent, activeTrackColor = theme.accent)
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    textColors.forEachIndexed { idx, col ->
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .clip(CircleShape)
+                                                .background(col)
+                                                .border(
+                                                    width = if (idx == editorTextColorIndex) 2.5.dp else 1.dp,
+                                                    color = if (idx == editorTextColorIndex) theme.accent else Color.Gray,
+                                                    shape = CircleShape
+                                                )
+                                                .pointerInput(idx) {
+                                                    detectHorizontalDragGestures { _, _ -> }
+                                                }
+                                                .let { mod ->
+                                                    mod
+                                                }
+                                        ) {
+                                            TextButton(
+                                                onClick = { editorTextColorIndex = idx },
+                                                modifier = Modifier.fillMaxSize(),
+                                                contentPadding = PaddingValues(0.dp)
+                                            ) {}
+                                        }
+                                    }
+                                }
+                                Text("POS Y", color = theme.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                Slider(
+                                    value = editorTextY,
+                                    onValueChange = { editorTextY = it },
+                                    valueRange = 0.12f..0.92f,
+                                    colors = SliderDefaults.colors(thumbColor = theme.accent, activeTrackColor = theme.accent),
+                                    modifier = Modifier.width(120.dp)
+                                )
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
                                 Button(
                                     onClick = { editorRotation = (editorRotation + 90) % 360 },
                                     colors = ButtonDefaults.buttonColors(containerColor = theme.dimAccent, contentColor = theme.accent),
                                     modifier = Modifier.weight(1f)
-                                ) { Text("ROTATE 90°", fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+                                ) { Text("ROTATE", fontWeight = FontWeight.Bold, fontSize = 11.sp) }
                                 Button(
                                     onClick = {
                                         editorRotation = 0
                                         editorBrightness = 0f
+                                        editorContrast = 1f
+                                        editorSaturation = 1f
+                                        editorFilter = PhotoFilter.NONE
                                         editorZoom = 1f
+                                        editorText = ""
+                                        editorTextY = 0.82f
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = theme.card, contentColor = theme.accent),
                                     modifier = Modifier.weight(1f)
