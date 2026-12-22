@@ -73,6 +73,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
@@ -744,21 +745,29 @@ fun EasyRemoveApp() {
                 }
             }
 
-            Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             IconButton(onClick = { scope.launch { drawerState.open() } }, modifier = Modifier.size(34.dp)) {
                                 Text("☰", color = theme.accent, fontSize = 18.sp, fontWeight = FontWeight.Black)
                             }
                             AnimatedContent(targetState = mode, transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) }, label = "modeTitle") { m ->
-                                Text(if (m == AppMode.CLEANER) "EASYREMOVE" else "EDITOR", color = theme.accent, fontSize = 18.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
+                                Text(if (m == AppMode.CLEANER) "EASYREMOVE" else "EDITOR", color = theme.accent, fontSize = 17.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
                             }
                         }
 
                         if (mode == AppMode.CLEANER) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                AnimatedVisibility(visible = pendingDelete.isNotEmpty()) {
+                                if (pendingDelete.isNotEmpty()) {
                                     Box(Modifier.clip(CircleShape).background(theme.delete.copy(alpha = 0.2f)).border(1.dp, theme.delete, CircleShape).padding(horizontal = 6.dp, vertical = 2.dp)) {
                                         Text("Q:${pendingDelete.size}", color = theme.delete, fontSize = 10.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
                                     }
@@ -771,7 +780,7 @@ fun EasyRemoveApp() {
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
                                     keyboardActions = KeyboardActions(onGo = { jumpToPhotoNumber() }),
                                     textStyle = LocalTextStyle.current.copy(fontSize = 11.sp, color = theme.accent, fontWeight = FontWeight.Bold),
-                                    modifier = Modifier.width(48.dp).height(44.dp)
+                                    modifier = Modifier.width(46.dp).height(42.dp)
                                 )
                                 Text(if (photos.isNotEmpty() && currentIndex < photos.size) "${currentIndex + 1}/${photos.size}" else "0/${photos.size}", color = theme.accent.copy(alpha = 0.8f), fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                                 TextButton(onClick = { undoLast() }, enabled = history.isNotEmpty(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp), modifier = Modifier.height(32.dp)) {
@@ -915,25 +924,49 @@ fun EasyRemoveApp() {
                     }
                 } else {
                     val borderColor by animateColorAsState(when { animatedOffsetX < -100f || tiltHoldDir == -1 -> theme.delete; animatedOffsetX > 100f || tiltHoldDir == 1 -> theme.accent; else -> theme.accent.copy(alpha = 0.45f) }, tween(160), label = "border")
-                    Box(Modifier.fillMaxWidth().weight(1f).padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+                    BoxWithConstraints(
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(vertical = 8.dp)
+                            .clipToBounds(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val slotW = maxWidth
+                        val slotH = maxHeight
                         AnimatedContent(targetState = currentIndex, transitionSpec = {
                             val d = lastActionDir
-                            (slideInHorizontally(tween(240)) { w -> if (d < 0) w / 3 else -w / 3 } + fadeIn(tween(180))) togetherWith (slideOutHorizontally(tween(240)) { w -> if (d < 0) -w / 2 else w / 2 } + fadeOut(tween(160)))
+                            (slideInHorizontally(tween(220)) { w -> if (d < 0) w / 3 else -w / 3 } + fadeIn(tween(160))) togetherWith (slideOutHorizontally(tween(220)) { w -> if (d < 0) -w / 2 else w / 2 } + fadeOut(tween(140)))
                         }, label = "photoTransition") { idx ->
                             val uri = photos.getOrNull(idx) ?: return@AnimatedContent
                             var aspect by remember(uri) { mutableFloatStateOf(readAspectRatio(context, uri)) }
+                            val fittedSize = remember(aspect, slotW, slotH) {
+                                val safeAspect = aspect.coerceIn(0.35f, 2.8f)
+                                val byWidthH = slotW / safeAspect
+                                if (byWidthH <= slotH) slotW to byWidthH else (slotH * safeAspect) to slotH
+                            }
                             Box(
-                                Modifier.fillMaxSize().offset { IntOffset(animatedOffsetX.roundToInt(), 0) }.scale(cardScale).rotate(animatedOffsetX / 45f),
+                                Modifier
+                                    .size(width = fittedSize.first, height = fittedSize.second)
+                                    .offset { IntOffset((animatedOffsetX * 0.65f).roundToInt(), 0) }
+                                    .scale(cardScale)
+                                    .rotate((animatedOffsetX / 75f).coerceIn(-8f, 8f)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Box(
-                                    Modifier.fillMaxWidth().fillMaxHeight().aspectRatio(aspect, matchHeightConstraintsFirst = false)
-                                        .padding(4.dp).alpha(glowAlpha).blur(28.dp)
-                                        .background(Brush.radialGradient(listOf(glowColor, Color.Transparent)), RoundedCornerShape(24.dp))
+                                    Modifier
+                                        .matchParentSize()
+                                        .padding(4.dp)
+                                        .alpha(glowAlpha)
+                                        .blur(24.dp)
+                                        .background(Brush.radialGradient(listOf(glowColor, Color.Transparent)), RoundedCornerShape(22.dp))
                                 )
                                 Box(
-                                    Modifier.fillMaxWidth().fillMaxHeight().aspectRatio(aspect, matchHeightConstraintsFirst = false)
-                                        .clip(RoundedCornerShape(20.dp)).background(theme.card).border(2.dp, borderColor, RoundedCornerShape(20.dp))
+                                    Modifier
+                                        .matchParentSize()
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(theme.card)
+                                        .border(2.dp, borderColor, RoundedCornerShape(18.dp))
                                         .pointerInput(uri) {
                                             detectHorizontalDragGestures(
                                                 onDragStart = { isDragging = true },
@@ -950,12 +983,12 @@ fun EasyRemoveApp() {
                                         onSuccess = { st ->
                                             val w = st.result.drawable.intrinsicWidth
                                             val h = st.result.drawable.intrinsicHeight
-                                            if (w > 0 && h > 0) aspect = (w.toFloat() / h.toFloat()).coerceIn(0.4f, 2.5f)
+                                            if (w > 0 && h > 0) aspect = w.toFloat() / h.toFloat()
                                         },
                                         modifier = Modifier.fillMaxSize()
                                     )
-                                    if (animatedOffsetX < -100f || tiltHoldDir == -1) Text("QUEUE DELETE", color = theme.delete, fontSize = 24.sp, fontWeight = FontWeight.Black, modifier = Modifier.align(Alignment.TopEnd).padding(20.dp))
-                                    else if (animatedOffsetX > 100f || tiltHoldDir == 1) Text("KEEP", color = theme.accent, fontSize = 28.sp, fontWeight = FontWeight.Black, modifier = Modifier.align(Alignment.TopStart).padding(20.dp))
+                                    if (animatedOffsetX < -100f || tiltHoldDir == -1) Text("QUEUE DELETE", color = theme.delete, fontSize = 22.sp, fontWeight = FontWeight.Black, modifier = Modifier.align(Alignment.TopEnd).padding(16.dp))
+                                    else if (animatedOffsetX > 100f || tiltHoldDir == 1) Text("KEEP", color = theme.accent, fontSize = 24.sp, fontWeight = FontWeight.Black, modifier = Modifier.align(Alignment.TopStart).padding(16.dp))
                                 }
                             }
                         }
@@ -963,11 +996,13 @@ fun EasyRemoveApp() {
                 }
 
                 if (mode == AppMode.CLEANER) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 6.dp)) {
-                        AnimatedContent(targetState = statusText, transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(120)) }, label = "statusAnim") { txt ->
-                            Text(txt, color = theme.accent.copy(alpha = 0.75f), fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                        }
-                        AnimatedVisibility(visible = hasPermission && currentIndex < photos.size && pendingDelete.isNotEmpty(), enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)
+                    ) {
+                        Text(statusText, color = theme.accent.copy(alpha = 0.75f), fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        if (hasPermission && currentIndex < photos.size && pendingDelete.isNotEmpty()) {
                             TactileButton("DELETE QUEUED (${pendingDelete.size})", theme.delete, theme.bg, { flushBatchDelete() }, Modifier.fillMaxWidth().height(44.dp))
                         }
                         if (hasPermission && currentIndex < photos.size) {
