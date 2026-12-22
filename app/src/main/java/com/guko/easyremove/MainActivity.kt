@@ -42,8 +42,10 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -55,6 +57,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -102,6 +106,8 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
+
+private const val APP_VERSION_NAME = "1.2"
 
 private enum class AppMode { CLEANER, EDITOR }
 private enum class SortOrder(val label: String) { NEWEST("NEWEST"), OLDEST("OLDEST"), SHUFFLE("SHUFFLE") }
@@ -172,6 +178,20 @@ private fun createSfxBank(context: Context): SfxBank {
     return SfxBank(pool, safeLoad(R.raw.keep), safeLoad(R.raw.delete), safeLoad(R.raw.all_delete), safeLoad(R.raw.switch_mode), safeLoad(R.raw.undo))
 }
 
+private fun hasMediaReadPermission(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val full = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+        val partial = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+        return full || partial
+    }
+    val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.READ_MEDIA_IMAGES
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+    return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+}
+
 private fun loadPhotos(context: Context, screenshotsOnly: Boolean, sortOrder: SortOrder): List<Uri> {
     val result = mutableListOf<Uri>()
     val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
@@ -201,6 +221,16 @@ private fun loadPhotos(context: Context, screenshotsOnly: Boolean, sortOrder: So
         }
     }
     return if (sortOrder == SortOrder.SHUFFLE) result.shuffled() else result
+}
+
+private fun readAspectRatio(context: Context, uri: Uri): Float {
+    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    runCatching {
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    }
+    val w = opts.outWidth
+    val h = opts.outHeight
+    return if (w > 0 && h > 0) (w.toFloat() / h.toFloat()).coerceIn(0.4f, 2.5f) else 3f / 4f
 }
 
 private fun buildColorMatrix(brightness: Float, contrast: Float, saturation: Float, filter: PhotoFilter): ColorMatrix {
@@ -373,6 +403,28 @@ private fun NeonTiltBar(progress: Float, neonColor: Color, trackColor: Color) {
 }
 
 @Composable
+private fun TactileButton(
+    text: String,
+    containerColor: Color,
+    contentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.96f else 1f, spring(stiffness = Spring.StiffnessHigh), label = "btnScale")
+    Button(
+        onClick = onClick,
+        interactionSource = interaction,
+        colors = ButtonDefaults.buttonColors(containerColor, contentColor),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier.scale(scale)
+    ) {
+        Text(text, fontWeight = FontWeight.Black, fontSize = 12.sp, maxLines = 1, softWrap = false)
+    }
+}
+
+@Composable
 fun EasyRemoveApp() {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -389,8 +441,17 @@ fun EasyRemoveApp() {
     val particles = remember { List(32) { BgParticle(Random.nextFloat(), Random.nextFloat(), Random.nextFloat() * 2.2f + 1.1f, Random.nextFloat() * 0.002f + 0.0006f, Random.nextFloat() * 0.28f + 0.08f) } }
     var particleTick by remember { mutableLongStateOf(0L) }
 
-    val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
-    var hasPermission by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED) }
+    val permissionsToRequest = remember {
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+            else ->
+                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+    var hasPermission by remember { mutableStateOf(hasMediaReadPermission(context)) }
 
     var sfxReloadKey by remember { mutableIntStateOf(0) }
     val sfxBank = remember(sfxReloadKey) { createSfxBank(context) }
@@ -418,7 +479,7 @@ fun EasyRemoveApp() {
         val lifecycle = activity?.lifecycle ?: return@DisposableEffect onDispose {}
         val obs = LifecycleEventObserver { _, ev ->
             when (ev) {
-                Lifecycle.Event.ON_RESUME -> { isAppInForeground = true; hasPermission = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED; sfxReloadKey += 1; applyBgmState(); activeRandomPlayer?.let { if (bgmEnabled) runCatching { it.start() } } }
+                Lifecycle.Event.ON_RESUME -> { isAppInForeground = true; hasPermission = hasMediaReadPermission(context); sfxReloadKey += 1; applyBgmState(); activeRandomPlayer?.let { if (bgmEnabled) runCatching { it.start() } } }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> { isAppInForeground = false; runCatching { if (bgmPlayer?.isPlaying == true) bgmPlayer.pause() }; runCatching { if (activeRandomPlayer?.isPlaying == true) activeRandomPlayer?.pause() } }
                 else -> Unit
             }
@@ -504,7 +565,10 @@ fun EasyRemoveApp() {
         rawOffsetX = 0f; statusText = "JUMPED TO ${currentIndex + 1}/${photos.size}"
     }
 
-    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted; if (granted) reloadLibrary() }
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        hasPermission = hasMediaReadPermission(context)
+        if (hasPermission) reloadLibrary()
+    }
     val batchDeleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             playSfx(sfxBank.allDelete); haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -611,7 +675,10 @@ fun EasyRemoveApp() {
         drawerContent = {
             ModalDrawerSheet(drawerContainerColor = theme.card, drawerContentColor = theme.accent) {
                 Column(Modifier.padding(18.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("EASYREMOVE", fontSize = 20.sp, fontWeight = FontWeight.Black, color = theme.accent)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("EASYREMOVE", fontSize = 20.sp, fontWeight = FontWeight.Black, color = theme.accent)
+                        Text("v$APP_VERSION_NAME", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = theme.accent.copy(alpha = 0.6f))
+                    }
                     Text("MODES", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = theme.accent.copy(alpha = 0.65f))
                     NavigationDrawerItem(label = { Text("Photo Cleaner", fontWeight = FontWeight.Bold) }, selected = mode == AppMode.CLEANER, onClick = { mode = AppMode.CLEANER; scope.launch { drawerState.close() } })
                     NavigationDrawerItem(label = { Text("Photo Editor", fontWeight = FontWeight.Bold) }, selected = mode == AppMode.EDITOR, onClick = { if (editorUri == null) editorUri = photos.getOrNull(currentIndex) ?: photos.firstOrNull(); mode = AppMode.EDITOR; scope.launch { drawerState.close() } })
@@ -637,7 +704,7 @@ fun EasyRemoveApp() {
                         Text("THEMES (${AppThemes.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = theme.accent)
                         Text(if (themesExpanded) "▲" else "▼", fontSize = 11.sp, color = theme.accent)
                     }
-                    AnimatedVisibility(visible = themesExpanded) {
+                    AnimatedVisibility(visible = themesExpanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             AppThemes.forEachIndexed { idx, t ->
                                 NavigationDrawerItem(
@@ -680,18 +747,20 @@ fun EasyRemoveApp() {
             Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            IconButton(onClick = { scope.launch { drawerState.open() } }, modifier = Modifier.size(36.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }, modifier = Modifier.size(34.dp)) {
                                 Text("☰", color = theme.accent, fontSize = 18.sp, fontWeight = FontWeight.Black)
                             }
-                            Text(if (mode == AppMode.CLEANER) "EASYREMOVE" else "EDITOR", color = theme.accent, fontSize = 20.sp, fontWeight = FontWeight.Black, maxLines = 1)
+                            AnimatedContent(targetState = mode, transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) }, label = "modeTitle") { m ->
+                                Text(if (m == AppMode.CLEANER) "EASYREMOVE" else "EDITOR", color = theme.accent, fontSize = 18.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
+                            }
                         }
 
                         if (mode == AppMode.CLEANER) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                if (pendingDelete.isNotEmpty()) {
-                                    Box(Modifier.clip(CircleShape).background(theme.delete.copy(alpha = 0.2f)).border(1.dp, theme.delete, CircleShape).padding(horizontal = 7.dp, vertical = 2.dp)) {
-                                        Text("Q:${pendingDelete.size}", color = theme.delete, fontSize = 10.sp, fontWeight = FontWeight.Black)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                AnimatedVisibility(visible = pendingDelete.isNotEmpty()) {
+                                    Box(Modifier.clip(CircleShape).background(theme.delete.copy(alpha = 0.2f)).border(1.dp, theme.delete, CircleShape).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                                        Text("Q:${pendingDelete.size}", color = theme.delete, fontSize = 10.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
                                     }
                                 }
                                 OutlinedTextField(
@@ -702,16 +771,16 @@ fun EasyRemoveApp() {
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
                                     keyboardActions = KeyboardActions(onGo = { jumpToPhotoNumber() }),
                                     textStyle = LocalTextStyle.current.copy(fontSize = 11.sp, color = theme.accent, fontWeight = FontWeight.Bold),
-                                    modifier = Modifier.width(56.dp).height(44.dp)
+                                    modifier = Modifier.width(48.dp).height(44.dp)
                                 )
-                                Text(if (photos.isNotEmpty() && currentIndex < photos.size) "${currentIndex + 1}/${photos.size}" else "0/${photos.size}", color = theme.accent.copy(alpha = 0.8f), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                TextButton(onClick = { undoLast() }, enabled = history.isNotEmpty(), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp), modifier = Modifier.height(32.dp)) {
-                                    Text("UNDO", color = if (history.isNotEmpty()) theme.accent else theme.accent.copy(alpha = 0.3f), fontSize = 11.sp, fontWeight = FontWeight.Black, softWrap = false)
+                                Text(if (photos.isNotEmpty() && currentIndex < photos.size) "${currentIndex + 1}/${photos.size}" else "0/${photos.size}", color = theme.accent.copy(alpha = 0.8f), fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                TextButton(onClick = { undoLast() }, enabled = history.isNotEmpty(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp), modifier = Modifier.height(32.dp)) {
+                                    Text("UNDO", color = if (history.isNotEmpty()) theme.accent else theme.accent.copy(alpha = 0.3f), fontSize = 11.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
                                 }
                             }
                         } else {
                             FilledTonalButton(onClick = { photoPickerLauncher.launch("image/*") }, colors = ButtonDefaults.filledTonalButtonColors(theme.dimAccent, theme.accent), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp), modifier = Modifier.height(34.dp)) {
-                                Text("PICK PHOTO", fontSize = 11.sp, fontWeight = FontWeight.Black)
+                                Text("PICK PHOTO", fontSize = 11.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -728,10 +797,10 @@ fun EasyRemoveApp() {
                                 FilledTonalIconButton(onClick = { showVolumeSlider = !showVolumeSlider }, modifier = Modifier.size(34.dp)) { Text("${(bgmVolume * 100).roundToInt()}%", fontWeight = FontWeight.Bold, fontSize = 9.sp) }
                             }
                         }
-                        AnimatedVisibility(visible = tiltEnabled && tiltHoldProgress > 0f) {
+                        AnimatedVisibility(visible = tiltEnabled && tiltHoldProgress > 0f, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                             NeonTiltBar(tiltHoldProgress, if (tiltHoldDir == -1) theme.delete else theme.accent, theme.card)
                         }
-                        AnimatedVisibility(visible = showVolumeSlider) {
+                        AnimatedVisibility(visible = showVolumeSlider, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(theme.card).padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("BGM VOL", color = theme.accent, fontSize = 11.sp, fontWeight = FontWeight.Black)
                                 Slider(value = bgmVolume, onValueChange = { bgmVolume = it; if (it > 0f) bgmEnabled = true }, modifier = Modifier.weight(1f))
@@ -743,7 +812,7 @@ fun EasyRemoveApp() {
                 if (!hasPermission && mode == AppMode.CLEANER) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text("GRANT PHOTO ACCESS TO START", color = theme.accent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                        Button(onClick = { permLauncher.launch(permission) }, colors = ButtonDefaults.buttonColors(theme.accent, theme.bg)) { Text("ALLOW ACCESS", fontWeight = FontWeight.Black) }
+                        TactileButton("ALLOW ACCESS", theme.accent, theme.bg, { permLauncher.launch(permissionsToRequest) })
                     }
                 } else if (mode == AppMode.EDITOR) {
                     Column(Modifier.fillMaxSize().padding(top = 6.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
@@ -753,40 +822,27 @@ fun EasyRemoveApp() {
                                     if (brushTool == BrushTool.NONE) return@pointerInput
                                     detectDragGestures(
                                         onDragStart = { start ->
-                                            val pt = StrokePoint(
-                                                (start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
-                                                (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                            )
-                                            strokes = strokes + DrawStroke(
-                                                tool = brushTool,
-                                                colorArgb = palette.getOrElse(editorTextColorIndex) { Color.White }.toArgb(),
-                                                widthFrac = 0.03f,
-                                                points = listOf(pt)
-                                            )
+                                            val pt = StrokePoint((start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f), (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f))
+                                            strokes = strokes + DrawStroke(brushTool, palette.getOrElse(editorTextColorIndex) { Color.White }.toArgb(), 0.03f, listOf(pt))
                                         },
                                         onDrag = { change, _ ->
                                             change.consume()
-                                            val pt = StrokePoint(
-                                                (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
-                                                (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                            )
-                                            val current = strokes
-                                            val last = current.lastOrNull() ?: return@detectDragGestures
-                                            strokes = current.dropLast(1) + last.copy(points = last.points + pt)
+                                            val pt = StrokePoint((change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f), (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f))
+                                            val cur = strokes
+                                            val last = cur.lastOrNull() ?: return@detectDragGestures
+                                            strokes = cur.dropLast(1) + last.copy(points = last.points + pt)
                                         }
                                     )
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            val bmp = editorPreview
-                            if (bmp != null) {
-                                Image(
-                                    bitmap = bmp.asImageBitmap(),
-                                    contentDescription = "Edited photo",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else Text("TAP 'PICK PHOTO' TO START", color = theme.accent.copy(alpha = 0.7f), fontWeight = FontWeight.Bold)
+                            AnimatedContent(targetState = editorPreview, transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) }, label = "editorPreviewAnim") { bmp ->
+                                if (bmp != null) {
+                                    Image(bitmap = bmp.asImageBitmap(), contentDescription = "Edited photo", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                                } else {
+                                    Text("TAP 'PICK PHOTO' TO START", color = theme.accent.copy(alpha = 0.7f), fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
 
                         Column(Modifier.fillMaxWidth().heightIn(max = 310.dp).verticalScroll(rememberScrollState()).padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -816,11 +872,7 @@ fun EasyRemoveApp() {
                                 Slider(value = editorRotZ, onValueChange = { editorRotZ = it }, valueRange = -45f..45f, modifier = Modifier.weight(1f))
                             }
 
-                            OutlinedTextField(
-                                value = editorText, onValueChange = { editorText = it },
-                                placeholder = { Text("Caption text...", fontSize = 12.sp) }, singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            OutlinedTextField(value = editorText, onValueChange = { editorText = it }, placeholder = { Text("Caption text...", fontSize = 12.sp) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 palette.forEachIndexed { idx, col ->
                                     Box(Modifier.size(22.dp).clip(CircleShape).background(col).border(if (idx == editorTextColorIndex) 2.5.dp else 1.dp, theme.accent, CircleShape).clickable { editorTextColorIndex = idx })
@@ -836,54 +888,75 @@ fun EasyRemoveApp() {
                             }
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                Button(onClick = { editorRotation = (editorRotation + 90) % 360 }, modifier = Modifier.weight(1f)) { Text("ROT 90°", fontSize = 11.sp) }
-                                Button(onClick = {
+                                TactileButton("ROT 90°", theme.dimAccent, theme.accent, { editorRotation = (editorRotation + 90) % 360 }, Modifier.weight(1f))
+                                TactileButton("RESET", theme.card, theme.accent, {
                                     editorRotation = 0; editorBrightness = 0f; editorContrast = 1f; editorSaturation = 1f
                                     editorFilter = PhotoFilter.NONE; editorCropRatio = CropRatio.CUSTOM; editorZoom = 1f
                                     editorRotX = 0f; editorRotY = 0f; editorRotZ = 0f; editorText = ""; editorTextX = 0.5f; editorTextY = 0.82f
                                     editorTextScale = 1f; editorTextRot = 0f; strokes = emptyList(); brushTool = BrushTool.NONE
-                                }, modifier = Modifier.weight(1f)) { Text("RESET", fontSize = 11.sp) }
-                                Button(enabled = !isSavingEdit && editorPreview != null, onClick = {
-                                    val bmp = editorPreview ?: return@Button; isSavingEdit = true
+                                }, Modifier.weight(1f))
+                                TactileButton(if (isSavingEdit) "..." else "SAVE", theme.accent, theme.bg, {
+                                    if (isSavingEdit) return@TactileButton
+                                    val bmp = editorPreview ?: return@TactileButton
+                                    isSavingEdit = true
                                     scope.launch {
                                         val ok = withContext(Dispatchers.IO) { saveEditedBitmapToGallery(context, bmp) }
                                         isSavingEdit = false; statusText = if (ok) "SAVED TO PICTURES/EASYREMOVE" else "SAVE FAILED"; mode = AppMode.CLEANER
                                     }
-                                }, modifier = Modifier.weight(1f)) { Text(if (isSavingEdit) "..." else "SAVE", fontSize = 11.sp, fontWeight = FontWeight.Black) }
+                                }, Modifier.weight(1f))
                             }
                         }
                     }
                 } else if (currentIndex >= photos.size) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(if (photos.isEmpty()) "NO PHOTOS FOUND" else "REVIEW DONE!", color = theme.accent, fontSize = 22.sp, fontWeight = FontWeight.Black)
-                        if (pendingDelete.isNotEmpty()) Button(onClick = { flushBatchDelete() }, colors = ButtonDefaults.buttonColors(theme.delete, theme.bg)) { Text("DELETE QUEUED (${pendingDelete.size})", fontWeight = FontWeight.Black) }
-                        Button(onClick = { reloadLibrary() }) { Text("RELOAD") }
+                        if (pendingDelete.isNotEmpty()) TactileButton("DELETE QUEUED (${pendingDelete.size})", theme.delete, theme.bg, { flushBatchDelete() })
+                        TactileButton("RELOAD", theme.dimAccent, theme.accent, { reloadLibrary() })
                     }
                 } else {
                     val borderColor by animateColorAsState(when { animatedOffsetX < -100f || tiltHoldDir == -1 -> theme.delete; animatedOffsetX > 100f || tiltHoldDir == 1 -> theme.accent; else -> theme.accent.copy(alpha = 0.45f) }, tween(160), label = "border")
                     Box(Modifier.fillMaxWidth().weight(1f).padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                        Box(Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 6.dp).alpha(glowAlpha).blur(34.dp).background(Brush.radialGradient(listOf(glowColor, Color.Transparent)), RoundedCornerShape(28.dp)))
                         AnimatedContent(targetState = currentIndex, transitionSpec = {
                             val d = lastActionDir
-                            (slideInHorizontally(tween(220)) { w -> if (d < 0) w / 3 else -w / 3 } + fadeIn(tween(180))) togetherWith (slideOutHorizontally(tween(220)) { w -> if (d < 0) -w / 2 else w / 2 } + fadeOut(tween(160)))
+                            (slideInHorizontally(tween(240)) { w -> if (d < 0) w / 3 else -w / 3 } + fadeIn(tween(180))) togetherWith (slideOutHorizontally(tween(240)) { w -> if (d < 0) -w / 2 else w / 2 } + fadeOut(tween(160)))
                         }, label = "photoTransition") { idx ->
                             val uri = photos.getOrNull(idx) ?: return@AnimatedContent
+                            var aspect by remember(uri) { mutableFloatStateOf(readAspectRatio(context, uri)) }
                             Box(
-                                Modifier.fillMaxSize().offset { IntOffset(animatedOffsetX.roundToInt(), 0) }.scale(cardScale).rotate(animatedOffsetX / 45f)
-                                    .clip(RoundedCornerShape(20.dp)).background(theme.card).border(2.dp, borderColor, RoundedCornerShape(20.dp))
-                                    .pointerInput(uri) {
-                                        detectHorizontalDragGestures(
-                                            onDragStart = { isDragging = true },
-                                            onDragEnd = { isDragging = false; when { rawOffsetX < -210f -> queueDelete(uri); rawOffsetX > 210f -> keepPhoto(uri); else -> rawOffsetX = 0f } },
-                                            onDragCancel = { isDragging = false; rawOffsetX = 0f },
-                                            onHorizontalDrag = { _, amt -> rawOffsetX += amt }
-                                        )
-                                    },
+                                Modifier.fillMaxSize().offset { IntOffset(animatedOffsetX.roundToInt(), 0) }.scale(cardScale).rotate(animatedOffsetX / 45f),
                                 contentAlignment = Alignment.Center
                             ) {
-                                AsyncImage(model = uri, contentDescription = "Photo to review", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
-                                if (animatedOffsetX < -100f || tiltHoldDir == -1) Text("QUEUE DELETE", color = theme.delete, fontSize = 24.sp, fontWeight = FontWeight.Black, modifier = Modifier.align(Alignment.TopEnd).padding(20.dp))
-                                else if (animatedOffsetX > 100f || tiltHoldDir == 1) Text("KEEP", color = theme.accent, fontSize = 28.sp, fontWeight = FontWeight.Black, modifier = Modifier.align(Alignment.TopStart).padding(20.dp))
+                                Box(
+                                    Modifier.fillMaxWidth().fillMaxHeight().aspectRatio(aspect, matchHeightConstraintsFirst = false)
+                                        .padding(4.dp).alpha(glowAlpha).blur(28.dp)
+                                        .background(Brush.radialGradient(listOf(glowColor, Color.Transparent)), RoundedCornerShape(24.dp))
+                                )
+                                Box(
+                                    Modifier.fillMaxWidth().fillMaxHeight().aspectRatio(aspect, matchHeightConstraintsFirst = false)
+                                        .clip(RoundedCornerShape(20.dp)).background(theme.card).border(2.dp, borderColor, RoundedCornerShape(20.dp))
+                                        .pointerInput(uri) {
+                                            detectHorizontalDragGestures(
+                                                onDragStart = { isDragging = true },
+                                                onDragEnd = { isDragging = false; when { rawOffsetX < -210f -> queueDelete(uri); rawOffsetX > 210f -> keepPhoto(uri); else -> rawOffsetX = 0f } },
+                                                onDragCancel = { isDragging = false; rawOffsetX = 0f },
+                                                onHorizontalDrag = { _, amt -> rawOffsetX += amt }
+                                            )
+                                        }
+                                ) {
+                                    AsyncImage(
+                                        model = uri,
+                                        contentDescription = "Photo to review",
+                                        contentScale = ContentScale.Fit,
+                                        onSuccess = { st ->
+                                            val w = st.result.drawable.intrinsicWidth
+                                            val h = st.result.drawable.intrinsicHeight
+                                            if (w > 0 && h > 0) aspect = (w.toFloat() / h.toFloat()).coerceIn(0.4f, 2.5f)
+                                        },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    if (animatedOffsetX < -100f || tiltHoldDir == -1) Text("QUEUE DELETE", color = theme.delete, fontSize = 24.sp, fontWeight = FontWeight.Black, modifier = Modifier.align(Alignment.TopEnd).padding(20.dp))
+                                    else if (animatedOffsetX > 100f || tiltHoldDir == 1) Text("KEEP", color = theme.accent, fontSize = 28.sp, fontWeight = FontWeight.Black, modifier = Modifier.align(Alignment.TopStart).padding(20.dp))
+                                }
                             }
                         }
                     }
@@ -891,17 +964,17 @@ fun EasyRemoveApp() {
 
                 if (mode == AppMode.CLEANER) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 6.dp)) {
-                        Text(statusText, color = theme.accent.copy(alpha = 0.75f), fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                        AnimatedVisibility(visible = hasPermission && currentIndex < photos.size && pendingDelete.isNotEmpty()) {
-                            Button(onClick = { flushBatchDelete() }, colors = ButtonDefaults.buttonColors(theme.delete, theme.bg), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().height(44.dp)) {
-                                Text("DELETE QUEUED (${pendingDelete.size})", fontWeight = FontWeight.Black, fontSize = 13.sp)
-                            }
+                        AnimatedContent(targetState = statusText, transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(120)) }, label = "statusAnim") { txt ->
+                            Text(txt, color = theme.accent.copy(alpha = 0.75f), fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                        AnimatedVisibility(visible = hasPermission && currentIndex < photos.size && pendingDelete.isNotEmpty(), enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                            TactileButton("DELETE QUEUED (${pendingDelete.size})", theme.delete, theme.bg, { flushBatchDelete() }, Modifier.fillMaxWidth().height(44.dp))
                         }
                         if (hasPermission && currentIndex < photos.size) {
                             val uri = photos[currentIndex]
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(onClick = { queueDelete(uri) }, colors = ButtonDefaults.buttonColors(theme.delete.copy(alpha = 0.2f), theme.delete), shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f).height(48.dp)) { Text("QUEUE DELETE", fontWeight = FontWeight.Black, fontSize = 12.sp, softWrap = false) }
-                                Button(onClick = { keepPhoto(uri) }, colors = ButtonDefaults.buttonColors(theme.dimAccent, theme.accent), shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f).height(48.dp)) { Text("KEEP", fontWeight = FontWeight.Black, fontSize = 12.sp, softWrap = false) }
+                                TactileButton("QUEUE DELETE", theme.delete.copy(alpha = 0.2f), theme.delete, { queueDelete(uri) }, Modifier.weight(1f).height(48.dp))
+                                TactileButton("KEEP", theme.dimAccent, theme.accent, { keepPhoto(uri) }, Modifier.weight(1f).height(48.dp))
                             }
                         }
                     }
