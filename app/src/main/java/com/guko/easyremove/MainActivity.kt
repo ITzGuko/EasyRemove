@@ -54,7 +54,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -76,7 +75,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -262,7 +260,6 @@ private fun renderEditedBitmap(
     val canvas = AndroidCanvas(out)
     val cm = buildColorMatrix(brightness, contrast, saturation, filter)
 
-    // Free transform X/Y/Z via Android Camera
     val cam = AndroidCamera().apply {
         rotateX(rotX)
         rotateY(rotY)
@@ -275,7 +272,6 @@ private fun renderEditedBitmap(
     canvas.concat(tMatrix)
     canvas.drawBitmap(cropped, 0f, 0f, Paint().apply { colorFilter = ColorMatrixColorFilter(cm) })
 
-    // Bake marker & mosaic blur strokes
     for (stroke in strokes) {
         if (stroke.points.isEmpty()) continue
         if (stroke.tool == BrushTool.MARKER) {
@@ -299,8 +295,8 @@ private fun renderEditedBitmap(
                 val cy = (pt.yFrac * out.height).roundToInt()
                 val sx = ((cx - block / 2) / block) * block
                 val sy = ((cy - block / 2) / block) * block
-                val sxC = sx.coerceIn(0, (out.width - 1).coerceAtLeast(0))
-                val syC = sy.coerceIn(0, (out.height - 1).coerceAtLeast(0))
+                val sxC = sx.coerceIn(0, (cropped.width - 1).coerceAtLeast(0))
+                val syC = sy.coerceIn(0, (cropped.height - 1).coerceAtLeast(0))
                 mosaicPaint.color = cropped.getPixel(sxC, syC)
                 canvas.drawRect(sxC.toFloat(), syC.toFloat(), (sxC + block).toFloat(), (syC + block).toFloat(), mosaicPaint)
             }
@@ -457,7 +453,6 @@ fun EasyRemoveApp() {
     var statusText by remember { mutableStateOf("LEFT: QUEUE DELETE  |  RIGHT: KEEP") }
     var pendingLegacyRecoverySender by remember { mutableStateOf<IntentSender?>(null) }
 
-    // Editor state
     var editorUri by remember { mutableStateOf<Uri?>(null) }
     var editorRotation by remember { mutableIntStateOf(0) }
     var editorBrightness by remember { mutableFloatStateOf(0f) }
@@ -754,17 +749,30 @@ fun EasyRemoveApp() {
                     Column(Modifier.fillMaxSize().padding(top = 6.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
                         Box(
                             Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(20.dp)).background(theme.card).border(1.dp, theme.accent.copy(alpha = 0.4f), RoundedCornerShape(20.dp))
-                                .pointerInput(brushTool, strokes) {
+                                .pointerInput(brushTool) {
                                     if (brushTool == BrushTool.NONE) return@pointerInput
                                     detectDragGestures(
                                         onDragStart = { start ->
-                                            val pt = StrokePoint((start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f), (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f))
-                                            strokes = strokes + DrawStroke(brushTool, palette.getOrElse(editorTextColorIndex) { Color.White }.toArgb(), 0.03f, listOf(pt))
+                                            val pt = StrokePoint(
+                                                (start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
+                                                (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                            )
+                                            strokes = strokes + DrawStroke(
+                                                tool = brushTool,
+                                                colorArgb = palette.getOrElse(editorTextColorIndex) { Color.White }.toArgb(),
+                                                widthFrac = 0.03f,
+                                                points = listOf(pt)
+                                            )
                                         },
                                         onDrag = { change, _ ->
-                                            val pt = StrokePoint((change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f), (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f))
-                                            val last = strokes.lastOrNull() ?: return@onDrag
-                                            strokes = strokes.dropLast(1) + last.copy(points = last.points + pt)
+                                            change.consume()
+                                            val pt = StrokePoint(
+                                                (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
+                                                (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                            )
+                                            val current = strokes
+                                            val last = current.lastOrNull() ?: return@detectDragGestures
+                                            strokes = current.dropLast(1) + last.copy(points = last.points + pt)
                                         }
                                     )
                                 },
@@ -776,11 +784,7 @@ fun EasyRemoveApp() {
                                     bitmap = bmp.asImageBitmap(),
                                     contentDescription = "Edited photo",
                                     contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize().graphicsLayer {
-                                        if (editorText.isNotBlank() && brushTool == BrushTool.NONE) {
-                                            // Drag/pinch/rotate hint stays reflected on export
-                                        }
-                                    }
+                                    modifier = Modifier.fillMaxSize()
                                 )
                             } else Text("TAP 'PICK PHOTO' TO START", color = theme.accent.copy(alpha = 0.7f), fontWeight = FontWeight.Bold)
                         }
@@ -799,17 +803,17 @@ fun EasyRemoveApp() {
 
                             Text("BRIGHT ${(editorBrightness * 100).roundToInt()}%  CONTRAST ${(editorContrast * 100).roundToInt()}%  SAT ${(editorSaturation * 100).roundToInt()}%  ZOOM ${String.format(Locale.US, "%.1fx", editorZoom)}", color = theme.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Slider(editorBrightness, { editorBrightness = it }, -0.5f..0.5f, modifier = Modifier.weight(1f))
-                                Slider(editorContrast, { editorContrast = it }, 0.5f..2f, modifier = Modifier.weight(1f))
-                                Slider(editorSaturation, { editorSaturation = it }, 0f..2f, modifier = Modifier.weight(1f))
-                                Slider(editorZoom, { editorZoom = it }, 1f..2.5f, modifier = Modifier.weight(1f))
+                                Slider(value = editorBrightness, onValueChange = { editorBrightness = it }, valueRange = -0.5f..0.5f, modifier = Modifier.weight(1f))
+                                Slider(value = editorContrast, onValueChange = { editorContrast = it }, valueRange = 0.5f..2f, modifier = Modifier.weight(1f))
+                                Slider(value = editorSaturation, onValueChange = { editorSaturation = it }, valueRange = 0f..2f, modifier = Modifier.weight(1f))
+                                Slider(value = editorZoom, onValueChange = { editorZoom = it }, valueRange = 1f..2.5f, modifier = Modifier.weight(1f))
                             }
 
                             Text("FREE TRANSFORM  X:${editorRotX.roundToInt()}°  Y:${editorRotY.roundToInt()}°  Z:${editorRotZ.roundToInt()}°", color = theme.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Slider(editorRotX, { editorRotX = it }, -35f..35f, modifier = Modifier.weight(1f))
-                                Slider(editorRotY, { editorRotY = it }, -35f..35f, modifier = Modifier.weight(1f))
-                                Slider(editorRotZ, { editorRotZ = it }, -45f..45f, modifier = Modifier.weight(1f))
+                                Slider(value = editorRotX, onValueChange = { editorRotX = it }, valueRange = -35f..35f, modifier = Modifier.weight(1f))
+                                Slider(value = editorRotY, onValueChange = { editorRotY = it }, valueRange = -35f..35f, modifier = Modifier.weight(1f))
+                                Slider(value = editorRotZ, onValueChange = { editorRotZ = it }, valueRange = -45f..45f, modifier = Modifier.weight(1f))
                             }
 
                             OutlinedTextField(
@@ -821,14 +825,14 @@ fun EasyRemoveApp() {
                                 palette.forEachIndexed { idx, col ->
                                     Box(Modifier.size(22.dp).clip(CircleShape).background(col).border(if (idx == editorTextColorIndex) 2.5.dp else 1.dp, theme.accent, CircleShape).clickable { editorTextColorIndex = idx })
                                 }
-                                Slider(editorTextX, { editorTextX = it }, 0.05f..0.95f, modifier = Modifier.weight(1f))
-                                Slider(editorTextY, { editorTextY = it }, 0.08f..0.95f, modifier = Modifier.weight(1f))
+                                Slider(value = editorTextX, onValueChange = { editorTextX = it }, valueRange = 0.05f..0.95f, modifier = Modifier.weight(1f))
+                                Slider(value = editorTextY, onValueChange = { editorTextY = it }, valueRange = 0.08f..0.95f, modifier = Modifier.weight(1f))
                             }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("SCALE", color = theme.accent, fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterVertically))
-                                Slider(editorTextScale, { editorTextScale = it }, 0.4f..2.5f, modifier = Modifier.weight(1f))
+                                Slider(value = editorTextScale, onValueChange = { editorTextScale = it }, valueRange = 0.4f..2.5f, modifier = Modifier.weight(1f))
                                 Text("ROT", color = theme.accent, fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterVertically))
-                                Slider(editorTextRot, { editorTextRot = it }, -180f..180f, modifier = Modifier.weight(1f))
+                                Slider(value = editorTextRot, onValueChange = { editorTextRot = it }, valueRange = -180f..180f, modifier = Modifier.weight(1f))
                             }
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
