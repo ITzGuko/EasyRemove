@@ -4,9 +4,17 @@ import android.Manifest
 import android.app.Activity
 import android.app.RecoverableSecurityException
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.IntentSender
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -35,6 +43,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -50,8 +59,10 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -66,10 +77,15 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
+
+private enum class AppMode { CLEANER, EDITOR }
 
 private data class AppTheme(
     val name: String,
@@ -90,6 +106,24 @@ private val AppThemes = listOf(
         dimAccent = Color(0xFF1A3A15),
         delete = Color(0xFFFF2A55),
         amber = Color(0xFFFFB800)
+    ),
+    AppTheme(
+        name = "CHERRY",
+        bg = Color(0xFF110508),
+        card = Color(0xFF1E0B11),
+        accent = Color(0xFFFF5C8A),
+        dimAccent = Color(0xFF471625),
+        delete = Color(0xFFFF2A55),
+        amber = Color(0xFFFFB3C6)
+    ),
+    AppTheme(
+        name = "CRIMSON",
+        bg = Color(0xFF0D0304),
+        card = Color(0xFF1B0709),
+        accent = Color(0xFFFF2E4C),
+        dimAccent = Color(0xFF4A0E16),
+        delete = Color(0xFFFF758F),
+        amber = Color(0xFFFF9E00)
     ),
     AppTheme(
         name = "BLUE",
@@ -118,6 +152,14 @@ private val AppThemes = listOf(
         delete = Color(0xFFEF4444),
         amber = Color(0xFFE4E4E7)
     )
+)
+
+private data class BgParticle(
+    val xFrac: Float,
+    val yFrac: Float,
+    val radiusDp: Float,
+    val speedY: Float,
+    val alpha: Float
 )
 
 private sealed interface HistoryEntry {
@@ -183,12 +225,86 @@ private fun loadPhotos(context: Context, screenshotsOnly: Boolean): List<Uri> {
     return result
 }
 
+private fun renderEditedBitmap(
+    context: Context,
+    uri: Uri,
+    rotationDeg: Int,
+    brightness: Float,
+    cropZoom: Float
+): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, bounds) }
+    val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+    val sample = (maxDim / 1600).coerceAtLeast(1)
+
+    val decoded = context.contentResolver.openInputStream(uri)?.use { input ->
+        BitmapFactory.decodeStream(input, BitmapFactory.Options().apply { inSampleSize = sample })
+    } ?: return null
+
+    val rotated = if (rotationDeg % 360 != 0) {
+        val m = Matrix().apply { postRotate((rotationDeg % 360).toFloat()) }
+        Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true).also {
+            if (it != decoded) decoded.recycle()
+        }
+    } else decoded
+
+    val clampedZoom = cropZoom.coerceIn(1f, 2f)
+    val cropW = (rotated.width / clampedZoom).roundToInt().coerceAtLeast(1)
+    val cropH = (rotated.height / clampedZoom).roundToInt().coerceAtLeast(1)
+    val cropX = ((rotated.width - cropW) / 2).coerceAtLeast(0)
+    val cropY = ((rotated.height - cropH) / 2).coerceAtLeast(0)
+
+    val cropped = Bitmap.createBitmap(rotated, cropX, cropY, cropW, cropH)
+    if (cropped != rotated) rotated.recycle()
+
+    val out = Bitmap.createBitmap(cropped.width, cropped.height, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(out)
+    val delta = brightness * 255f
+    val cm = ColorMatrix(
+        floatArrayOf(
+            1f, 0f, 0f, 0f, delta,
+            0f, 1f, 0f, 0f, delta,
+            0f, 0f, 1f, 0f, delta,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+    canvas.drawBitmap(cropped, 0f, 0f, Paint().apply { colorFilter = ColorMatrixColorFilter(cm) })
+    cropped.recycle()
+    return out
+}
+
+private fun saveEditedBitmapToGallery(context: Context, bitmap: Bitmap): Boolean {
+    val name = "EasyRemove_${System.currentTimeMillis()}.jpg"
+    val values = ContentValues().apply {
+        put(MediaStore.Images.Media.DISPLAY_NAME, name)
+        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/EasyRemove")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+    }
+    val resolver = context.contentResolver
+    val targetUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+    return runCatching {
+        resolver.openOutputStream(targetUri)?.use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        } ?: error("Null output stream")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(targetUri, values, null, null)
+        }
+        true
+    }.getOrElse {
+        runCatching { resolver.delete(targetUri, null, null) }
+        false
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent {
-            EasyRemoveApp()
-        }
+        setContent { EasyRemoveApp() }
     }
 }
 
@@ -197,9 +313,25 @@ fun EasyRemoveApp() {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val activity = context as? ComponentActivity
+    val scope = rememberCoroutineScope()
 
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    var mode by remember { mutableStateOf(AppMode.CLEANER) }
     var themeIndex by remember { mutableIntStateOf(0) }
     val theme = AppThemes[themeIndex]
+
+    val particles = remember {
+        List(28) {
+            BgParticle(
+                xFrac = Random.nextFloat(),
+                yFrac = Random.nextFloat(),
+                radiusDp = Random.nextFloat() * 2.2f + 1.1f,
+                speedY = Random.nextFloat() * 0.0014f + 0.0005f,
+                alpha = Random.nextFloat() * 0.28f + 0.08f
+            )
+        }
+    }
+    var particleTick by remember { mutableLongStateOf(0L) }
 
     val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_IMAGES
@@ -240,7 +372,6 @@ fun EasyRemoveApp() {
             }
         }.getOrNull()
     }
-
     var activeRandomPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
 
     fun applyBgmState() {
@@ -248,11 +379,8 @@ fun EasyRemoveApp() {
         val shouldPlay = bgmEnabled && isAppInForeground
         val effectiveVol = if (!shouldPlay) 0f else if (isDuckingForRandomSong) bgmVolume * 0.2f else bgmVolume
         runCatching { player.setVolume(effectiveVol, effectiveVol) }
-        if (shouldPlay && !player.isPlaying) {
-            runCatching { player.start() }
-        } else if (!shouldPlay && player.isPlaying) {
-            runCatching { player.pause() }
-        }
+        if (shouldPlay && !player.isPlaying) runCatching { player.start() }
+        else if (!shouldPlay && player.isPlaying) runCatching { player.pause() }
     }
 
     LaunchedEffect(bgmEnabled, bgmVolume, isDuckingForRandomSong, isAppInForeground) {
@@ -268,9 +396,7 @@ fun EasyRemoveApp() {
                     hasPermission = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
                     sfxReloadKey += 1
                     applyBgmState()
-                    activeRandomPlayer?.let { mp ->
-                        if (bgmEnabled) runCatching { mp.start() }
-                    }
+                    activeRandomPlayer?.let { mp -> if (bgmEnabled) runCatching { mp.start() } }
                 }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                     isAppInForeground = false
@@ -291,6 +417,13 @@ fun EasyRemoveApp() {
         }
     }
 
+    LaunchedEffect(isAppInForeground) {
+        while (isAppInForeground) {
+            delay(33L)
+            particleTick += 1L
+        }
+    }
+
     LaunchedEffect(Unit) {
         while (true) {
             val waitMs = Random.nextLong(from = 180_000L, until = 600_000L)
@@ -305,8 +438,7 @@ fun EasyRemoveApp() {
                     if (activeRandomPlayer == mp) activeRandomPlayer = null
                     isDuckingForRandomSong = false
                 }
-                val started = runCatching { randomPlayer.start() }.isSuccess
-                if (!started) {
+                if (runCatching { randomPlayer.start() }.isFailure) {
                     runCatching { randomPlayer.release() }
                     activeRandomPlayer = null
                     isDuckingForRandomSong = false
@@ -321,26 +453,31 @@ fun EasyRemoveApp() {
     var currentIndex by remember { mutableIntStateOf(0) }
     var rawOffsetX by remember { mutableFloatStateOf(0f) }
     var isDragging by remember { mutableStateOf(false) }
-    var lastActionDir by remember { mutableIntStateOf(1) } // -1 delete, 1 keep
+    var lastActionDir by remember { mutableIntStateOf(1) }
     var pendingDelete by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var history by remember { mutableStateOf<List<HistoryEntry>>(emptyList()) }
     var statusText by remember { mutableStateOf("LEFT: QUEUE DELETE  |  RIGHT: KEEP") }
     var pendingLegacyRecoverySender by remember { mutableStateOf<IntentSender?>(null) }
 
-    // Hold-to-confirm tilt state
+    // Editor state
+    var editorUri by remember { mutableStateOf<Uri?>(null) }
+    var editorRotation by remember { mutableIntStateOf(0) }
+    var editorBrightness by remember { mutableFloatStateOf(0f) }
+    var editorZoom by remember { mutableFloatStateOf(1f) }
+    var editorPreview by remember { mutableStateOf<Bitmap?>(null) }
+    var isSavingEdit by remember { mutableStateOf(false) }
+
+    // Lighter wrist-friendly tilt settings
     var tiltHoldProgress by remember { mutableFloatStateOf(0f) }
-    var tiltHoldDir by remember { mutableIntStateOf(0) } // -1 left/delete, 1 right/keep, 0 none
+    var tiltHoldDir by remember { mutableIntStateOf(0) }
     var tiltHoldStartMs by remember { mutableLongStateOf(0L) }
     var tiltArmed by remember { mutableStateOf(true) }
-    val tiltHoldDurationMs = 550L
+    val tiltHoldDurationMs = 340L
 
     val animatedOffsetX by animateFloatAsState(
         targetValue = rawOffsetX,
-        animationSpec = if (isDragging) {
-            spring(stiffness = Spring.StiffnessHigh)
-        } else {
-            spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow)
-        },
+        animationSpec = if (isDragging) spring(stiffness = Spring.StiffnessHigh)
+        else spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
         label = "cardOffsetX"
     )
 
@@ -353,18 +490,15 @@ fun EasyRemoveApp() {
         tiltHoldProgress = 0f
         tiltHoldDir = 0
         tiltArmed = true
+        if (editorUri == null) editorUri = photos.firstOrNull()
     }
 
-    val permLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPermission = granted
         if (granted) reloadLibrary()
     }
 
-    val batchDeleteLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartIntentSenderForResult()
-    ) { result ->
+    val batchDeleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             playSfx(sfxBank.allDelete)
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -380,19 +514,21 @@ fun EasyRemoveApp() {
         rawOffsetX = 0f
     }
 
-    val legacyRecoveryLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartIntentSenderForResult()
-    ) { res ->
+    val legacyRecoveryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
         pendingLegacyRecoverySender = null
-        statusText = if (res.resultCode == Activity.RESULT_OK) {
-            "APPROVED — TAP DELETE QUEUED AGAIN"
-        } else {
-            "DELETE CANCELLED — QUEUE KEPT"
-        }
+        statusText = if (res.resultCode == Activity.RESULT_OK) "APPROVED — TAP DELETE QUEUED AGAIN" else "DELETE CANCELLED — QUEUE KEPT"
     }
 
     LaunchedEffect(hasPermission, screenshotsOnly) {
         if (hasPermission) reloadLibrary()
+    }
+
+    LaunchedEffect(editorUri, editorRotation, editorBrightness, editorZoom, mode) {
+        val target = editorUri ?: return@LaunchedEffect
+        if (mode != AppMode.EDITOR) return@LaunchedEffect
+        editorPreview = withContext(Dispatchers.Default) {
+            renderEditedBitmap(context, target, editorRotation, editorBrightness, editorZoom)
+        }
     }
 
     fun queueDelete(uri: Uri) {
@@ -424,9 +560,8 @@ fun EasyRemoveApp() {
     val currentIndexState by rememberUpdatedState(currentIndex)
     val hasPermissionState by rememberUpdatedState(hasPermission)
 
-    // Hold-to-confirm accelerometer tilt with deadzone + re-arm latch
-    DisposableEffect(tiltEnabled) {
-        if (!tiltEnabled) {
+    DisposableEffect(tiltEnabled, mode) {
+        if (!tiltEnabled || mode != AppMode.CLEANER) {
             tiltHoldProgress = 0f
             tiltHoldDir = 0
             tiltArmed = true
@@ -447,38 +582,32 @@ fun EasyRemoveApp() {
                 val x = event.values[0]
                 val now = System.currentTimeMillis()
 
-                // Re-arm only after returning near neutral
-                if (abs(x) < 2.5f) {
+                if (abs(x) < 1.8f) {
                     tiltArmed = true
                     tiltHoldDir = 0
                     tiltHoldProgress = 0f
                     rawOffsetX = 0f
                     return
                 }
-
-                // Wider deadzone prevents jitter from natural hand angle
-                if (abs(x) < 3.0f) {
+                if (abs(x) < 2.2f) {
                     tiltHoldDir = 0
                     tiltHoldProgress = 0f
                     rawOffsetX = 0f
                     return
                 }
-
                 if (!tiltArmed) return
 
-                rawOffsetX = (-x * 36f).coerceIn(-280f, 280f)
+                rawOffsetX = (-x * 40f).coerceIn(-280f, 280f)
                 val targetDir = when {
-                    x > 5.5f -> -1 // tilt left -> delete
-                    x < -5.5f -> 1 // tilt right -> keep
+                    x > 4.0f -> -1
+                    x < -4.0f -> 1
                     else -> 0
                 }
-
                 if (targetDir == 0) {
                     tiltHoldDir = 0
                     tiltHoldProgress = 0f
                     return
                 }
-
                 if (tiltHoldDir != targetDir) {
                     tiltHoldDir = targetDir
                     tiltHoldStartMs = now
@@ -486,10 +615,8 @@ fun EasyRemoveApp() {
                     return
                 }
 
-                val elapsed = now - tiltHoldStartMs
-                val progress = (elapsed.toFloat() / tiltHoldDurationMs.toFloat()).coerceIn(0f, 1f)
+                val progress = ((now - tiltHoldStartMs).toFloat() / tiltHoldDurationMs).coerceIn(0f, 1f)
                 tiltHoldProgress = progress
-
                 if (progress >= 1f) {
                     tiltArmed = false
                     tiltHoldProgress = 0f
@@ -518,9 +645,7 @@ fun EasyRemoveApp() {
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         lastActionDir = if (last is HistoryEntry.QueuedDelete) 1 else -1
         history = history.dropLast(1)
-        if (last is HistoryEntry.QueuedDelete) {
-            pendingDelete = pendingDelete.filterNot { it == last.uri }
-        }
+        if (last is HistoryEntry.QueuedDelete) pendingDelete = pendingDelete.filterNot { it == last.uri }
         currentIndex = (currentIndex - 1).coerceAtLeast(0)
         rawOffsetX = 0f
         tiltHoldProgress = 0f
@@ -531,10 +656,7 @@ fun EasyRemoveApp() {
     fun flushBatchDelete() {
         if (pendingDelete.isEmpty()) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val intentSender = MediaStore.createDeleteRequest(
-                context.contentResolver,
-                pendingDelete
-            ).intentSender
+            val intentSender = MediaStore.createDeleteRequest(context.contentResolver, pendingDelete).intentSender
             batchDeleteLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
         } else {
             var removed = 0
@@ -543,28 +665,22 @@ fun EasyRemoveApp() {
                 try {
                     removed += context.contentResolver.delete(uri, null, null)
                 } catch (secEx: SecurityException) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                        secEx is RecoverableSecurityException
-                    ) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && secEx is RecoverableSecurityException) {
                         remaining.add(uri)
                         if (pendingLegacyRecoverySender == null) {
                             pendingLegacyRecoverySender = secEx.userAction.actionIntent.intentSender
                         }
-                    } else {
-                        remaining.add(uri)
-                    }
+                    } else remaining.add(uri)
                 } catch (_: Exception) {
                     remaining.add(uri)
                 }
             }
-
             val deletedSet = pendingDelete.toSet() - remaining.toSet()
             if (deletedSet.isNotEmpty()) playSfx(sfxBank.allDelete)
             photos = photos.filterNot { it in deletedSet }
             history = history.filterNot { it.uri in deletedSet }
             pendingDelete = remaining
             currentIndex = currentIndex.coerceAtMost(photos.size)
-
             val sender = pendingLegacyRecoverySender
             if (sender != null) {
                 statusText = "APPROVE DELETE PROMPT"
@@ -576,14 +692,13 @@ fun EasyRemoveApp() {
     }
 
     val dragFraction = (abs(animatedOffsetX) / 260f).coerceIn(0f, 1f)
-    val targetGlowColor = when {
-        animatedOffsetX < -80f || tiltHoldDir == -1 -> theme.delete
-        animatedOffsetX > 80f || tiltHoldDir == 1 -> theme.accent
-        pendingDelete.isNotEmpty() -> theme.amber.copy(alpha = 0.55f)
-        else -> theme.accent.copy(alpha = 0.5f)
-    }
     val glowColor by animateColorAsState(
-        targetValue = targetGlowColor,
+        targetValue = when {
+            animatedOffsetX < -80f || tiltHoldDir == -1 -> theme.delete
+            animatedOffsetX > 80f || tiltHoldDir == 1 -> theme.accent
+            pendingDelete.isNotEmpty() -> theme.amber.copy(alpha = 0.55f)
+            else -> theme.accent.copy(alpha = 0.5f)
+        },
         animationSpec = tween(220),
         label = "glowColor"
     )
@@ -598,494 +713,485 @@ fun EasyRemoveApp() {
         label = "cardScale"
     )
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(theme.bg)
-            .padding(horizontal = 16.dp, vertical = 14.dp)
-    ) {
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = theme.card,
+                drawerContentColor = theme.accent
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        text = "EASYREMOVE",
-                        color = theme.accent,
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = 1.5.sp,
-                        maxLines = 1
+                    Text("EASYREMOVE", fontSize = 20.sp, fontWeight = FontWeight.Black, color = theme.accent)
+                    Text("MODES", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = theme.accent.copy(alpha = 0.65f))
+                    NavigationDrawerItem(
+                        label = { Text("Photo Cleaner", fontWeight = FontWeight.Bold) },
+                        selected = mode == AppMode.CLEANER,
+                        onClick = {
+                            mode = AppMode.CLEANER
+                            scope.launch { drawerState.close() }
+                        }
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (pendingDelete.isNotEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(theme.delete.copy(alpha = 0.2f))
-                                    .border(1.dp, theme.delete, CircleShape)
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
-                            ) {
-                                Text(
-                                    text = "Q:${pendingDelete.size}",
-                                    color = theme.delete,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Black,
-                                    maxLines = 1
-                                )
+                    NavigationDrawerItem(
+                        label = { Text("Basic Photo Editor", fontWeight = FontWeight.Bold) },
+                        selected = mode == AppMode.EDITOR,
+                        onClick = {
+                            if (editorUri == null) editorUri = photos.getOrNull(currentIndex) ?: photos.firstOrNull()
+                            mode = AppMode.EDITOR
+                            scope.launch { drawerState.close() }
+                        }
+                    )
+                    HorizontalDivider(color = theme.accent.copy(alpha = 0.2f))
+                    Text("THEMES", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = theme.accent.copy(alpha = 0.65f))
+                    AppThemes.forEachIndexed { idx, t ->
+                        NavigationDrawerItem(
+                            label = { Text(t.name, fontWeight = if (idx == themeIndex) FontWeight.Black else FontWeight.Medium) },
+                            selected = idx == themeIndex,
+                            onClick = {
+                                themeIndex = idx
+                                playSfx(sfxBank.switchMode)
+                                statusText = "THEME: ${t.name}"
                             }
-                        }
-                        Text(
-                            text = if (photos.isNotEmpty() && currentIndex < photos.size) {
-                                "${currentIndex + 1}/${photos.size}"
-                            } else "0/${photos.size}",
-                            color = theme.accent.copy(alpha = 0.8f),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1
-                        )
-                        TextButton(
-                            onClick = { undoLast() },
-                            enabled = history.isNotEmpty(),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Text(
-                                text = "UNDO",
-                                color = if (history.isNotEmpty()) theme.accent else theme.accent.copy(alpha = 0.3f),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Black,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FilterChip(
-                            selected = screenshotsOnly,
-                            onClick = {
-                                playSfx(sfxBank.switchMode)
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                screenshotsOnly = !screenshotsOnly
-                            },
-                            label = {
-                                Text(
-                                    if (screenshotsOnly) "SHOTS" else "ALL",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = theme.dimAccent,
-                                selectedLabelColor = theme.accent,
-                                containerColor = theme.card,
-                                labelColor = theme.accent.copy(alpha = 0.7f)
-                            )
-                        )
-
-                        FilterChip(
-                            selected = tiltEnabled,
-                            onClick = {
-                                playSfx(sfxBank.switchMode)
-                                tiltEnabled = !tiltEnabled
-                                statusText = if (tiltEnabled) "HOLD TILT TO CONFIRM" else "TILT OFF"
-                            },
-                            label = {
-                                Text(
-                                    if (tiltEnabled) "TILT ON" else "TILT OFF",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = theme.accent.copy(alpha = 0.22f),
-                                selectedLabelColor = theme.accent,
-                                containerColor = theme.card,
-                                labelColor = theme.accent.copy(alpha = 0.7f)
-                            )
-                        )
-
-                        FilterChip(
-                            selected = false,
-                            onClick = {
-                                playSfx(sfxBank.switchMode)
-                                themeIndex = (themeIndex + 1) % AppThemes.size
-                                statusText = "THEME: ${AppThemes[themeIndex].name}"
-                            },
-                            label = {
-                                Text(
-                                    theme.name,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = theme.card,
-                                labelColor = theme.accent
-                            )
-                        )
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        FilledTonalIconButton(
-                            onClick = {
-                                bgmEnabled = !bgmEnabled
-                                statusText = if (bgmEnabled) "BGM ON" else "BGM MUTED"
-                            },
-                            colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = if (bgmEnabled) theme.dimAccent else theme.card,
-                                contentColor = if (bgmEnabled) theme.accent else theme.accent.copy(alpha = 0.4f)
-                            ),
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Text(
-                                text = if (bgmEnabled) "♪" else "×",
-                                fontWeight = FontWeight.Black,
-                                fontSize = 14.sp
-                            )
-                        }
-
-                        FilledTonalIconButton(
-                            onClick = { showVolumeSlider = !showVolumeSlider },
-                            colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = if (showVolumeSlider) theme.accent.copy(alpha = 0.22f) else theme.card,
-                                contentColor = theme.accent
-                            ),
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Text(
-                                text = "${(bgmVolume * 100).roundToInt()}%",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 9.sp,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-
-                // Hold-to-confirm tilt progress bar
-                AnimatedVisibility(visible = tiltEnabled && tiltHoldProgress > 0f) {
-                    LinearProgressIndicator(
-                        progress = { tiltHoldProgress },
-                        color = if (tiltHoldDir == -1) theme.delete else theme.accent,
-                        trackColor = theme.card,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                    )
-                }
-
-                AnimatedVisibility(visible = showVolumeSlider) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(theme.card)
-                            .border(1.dp, theme.accent.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = "BGM VOL",
-                            color = theme.accent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Black
-                        )
-                        Slider(
-                            value = bgmVolume,
-                            onValueChange = { value ->
-                                bgmVolume = value
-                                if (value > 0f && !bgmEnabled) bgmEnabled = true
-                            },
-                            colors = SliderDefaults.colors(
-                                thumbColor = theme.accent,
-                                activeTrackColor = theme.accent,
-                                inactiveTrackColor = theme.dimAccent
-                            ),
-                            modifier = Modifier.weight(1f)
                         )
                     }
                 }
             }
-
-            if (!hasPermission) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    Text(
-                        text = "GRANT PHOTO ACCESS TO START CLEANING",
-                        color = theme.accent,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
+        }
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(theme.bg)
+        ) {
+            // Subtle drifting background particles
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val tick = particleTick
+                for (p in particles) {
+                    val y = ((p.yFrac + tick * p.speedY) % 1f + 1f) % 1f
+                    drawCircle(
+                        color = theme.accent.copy(alpha = p.alpha),
+                        radius = p.radiusDp.dp.toPx(),
+                        center = Offset(p.xFrac * size.width, y * size.height)
                     )
-                    Button(
-                        onClick = { permLauncher.launch(permission) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = theme.accent,
-                            contentColor = theme.bg
-                        ),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("ALLOW ACCESS", fontWeight = FontWeight.Black)
-                    }
-                }
-            } else if (currentIndex >= photos.size) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = if (photos.isEmpty()) "NO PHOTOS FOUND" else "REVIEW DONE!",
-                        color = theme.accent,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Black
-                    )
-                    if (pendingDelete.isNotEmpty()) {
-                        Button(
-                            onClick = { flushBatchDelete() },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = theme.delete,
-                                contentColor = theme.bg
-                            ),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("DELETE QUEUED (${pendingDelete.size})", fontWeight = FontWeight.Black)
-                        }
-                    }
-                    Button(
-                        onClick = { reloadLibrary() },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = theme.dimAccent,
-                            contentColor = theme.accent
-                        ),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("RELOAD", fontWeight = FontWeight.Bold)
-                    }
-                }
-            } else {
-                val borderColor by animateColorAsState(
-                    targetValue = when {
-                        animatedOffsetX < -100f || tiltHoldDir == -1 -> theme.delete
-                        animatedOffsetX > 100f || tiltHoldDir == 1 -> theme.accent
-                        else -> theme.accent.copy(alpha = 0.45f)
-                    },
-                    animationSpec = tween(160),
-                    label = "borderColor"
-                )
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .padding(vertical = 12.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 4.dp, vertical = 6.dp)
-                            .alpha(glowAlpha)
-                            .blur(34.dp)
-                            .background(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(glowColor, Color.Transparent)
-                                ),
-                                shape = RoundedCornerShape(28.dp)
-                            )
-                    )
-
-                    AnimatedContent(
-                        targetState = currentIndex,
-                        transitionSpec = {
-                            val dir = lastActionDir
-                            (slideInHorizontally(animationSpec = tween(220)) { width ->
-                                if (dir < 0) width / 3 else -width / 3
-                            } + fadeIn(tween(180))) togetherWith (
-                                slideOutHorizontally(animationSpec = tween(220)) { width ->
-                                    if (dir < 0) -width / 2 else width / 2
-                                } + fadeOut(tween(160))
-                            )
-                        },
-                        label = "photoTransition"
-                    ) { idx ->
-                        val currentUri = photos.getOrNull(idx) ?: return@AnimatedContent
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .offset { IntOffset(animatedOffsetX.roundToInt(), 0) }
-                                .scale(cardScale)
-                                .rotate(animatedOffsetX / 45f)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(theme.card)
-                                .border(2.dp, borderColor, RoundedCornerShape(20.dp))
-                                .pointerInput(currentUri) {
-                                    detectHorizontalDragGestures(
-                                        onDragStart = { isDragging = true },
-                                        onDragEnd = {
-                                            isDragging = false
-                                            when {
-                                                rawOffsetX < -210f -> queueDelete(currentUri)
-                                                rawOffsetX > 210f -> keepPhoto(currentUri)
-                                                else -> rawOffsetX = 0f
-                                            }
-                                        },
-                                        onDragCancel = {
-                                            isDragging = false
-                                            rawOffsetX = 0f
-                                        },
-                                        onHorizontalDrag = { _, dragAmount ->
-                                            rawOffsetX += dragAmount
-                                        }
-                                    )
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            AsyncImage(
-                                model = currentUri,
-                                contentDescription = "Photo to review",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
-                            )
-
-                            if (animatedOffsetX < -100f || tiltHoldDir == -1) {
-                                Text(
-                                    text = "QUEUE DELETE",
-                                    color = theme.delete,
-                                    fontSize = 24.sp,
-                                    fontWeight = FontWeight.Black,
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(20.dp)
-                                )
-                            } else if (animatedOffsetX > 100f || tiltHoldDir == 1) {
-                                Text(
-                                    text = "KEEP",
-                                    color = theme.accent,
-                                    fontSize = 28.sp,
-                                    fontWeight = FontWeight.Black,
-                                    modifier = Modifier
-                                        .align(Alignment.TopStart)
-                                        .padding(20.dp)
-                                )
-                            }
-                        }
-                    }
                 }
             }
 
             Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(bottom = 6.dp)
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = statusText,
-                    color = theme.accent.copy(alpha = 0.75f),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp,
-                    maxLines = 1
-                )
-
-                AnimatedVisibility(
-                    visible = hasPermission && currentIndex < photos.size && pendingDelete.isNotEmpty()
-                ) {
-                    Button(
-                        onClick = { flushBatchDelete() },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = theme.delete,
-                            contentColor = theme.bg
-                        ),
-                        shape = RoundedCornerShape(12.dp),
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(44.dp)
+                            .padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "DELETE QUEUED (${pendingDelete.size})",
-                            fontWeight = FontWeight.Black,
-                            fontSize = 13.sp,
-                            maxLines = 1
-                        )
-                    }
-                }
-
-                if (hasPermission && currentIndex < photos.size) {
-                    val currentUri = photos[currentIndex]
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
-                            onClick = { queueDelete(currentUri) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = theme.delete.copy(alpha = 0.2f),
-                                contentColor = theme.delete
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                        ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            IconButton(
+                                onClick = { scope.launch { drawerState.open() } },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Text("☰", color = theme.accent, fontSize = 18.sp, fontWeight = FontWeight.Black)
+                            }
                             Text(
-                                text = "QUEUE DELETE",
+                                text = if (mode == AppMode.CLEANER) "EASYREMOVE" else "EDITOR",
+                                color = theme.accent,
+                                fontSize = 20.sp,
                                 fontWeight = FontWeight.Black,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                softWrap = false
+                                letterSpacing = 1.2.sp,
+                                maxLines = 1
                             )
                         }
 
-                        Button(
-                            onClick = { keepPhoto(currentUri) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = theme.dimAccent,
-                                contentColor = theme.accent
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
+                        if (mode == AppMode.CLEANER) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (pendingDelete.isNotEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(theme.delete.copy(alpha = 0.2f))
+                                            .border(1.dp, theme.delete, CircleShape)
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    ) {
+                                        Text("Q:${pendingDelete.size}", color = theme.delete, fontSize = 11.sp, fontWeight = FontWeight.Black)
+                                    }
+                                }
+                                Text(
+                                    text = if (photos.isNotEmpty() && currentIndex < photos.size) "${currentIndex + 1}/${photos.size}" else "0/${photos.size}",
+                                    color = theme.accent.copy(alpha = 0.8f),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                TextButton(
+                                    onClick = { undoLast() },
+                                    enabled = history.isNotEmpty(),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(32.dp)
+                                ) {
+                                    Text(
+                                        "UNDO",
+                                        color = if (history.isNotEmpty()) theme.accent else theme.accent.copy(alpha = 0.3f),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Black,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (mode == AppMode.CLEANER) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "KEEP",
-                                fontWeight = FontWeight.Black,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                softWrap = false
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterChip(
+                                    selected = screenshotsOnly,
+                                    onClick = {
+                                        playSfx(sfxBank.switchMode)
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        screenshotsOnly = !screenshotsOnly
+                                    },
+                                    label = { Text(if (screenshotsOnly) "SHOTS" else "ALL", fontSize = 10.sp, fontWeight = FontWeight.Bold) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = theme.dimAccent,
+                                        selectedLabelColor = theme.accent,
+                                        containerColor = theme.card,
+                                        labelColor = theme.accent.copy(alpha = 0.7f)
+                                    )
+                                )
+                                FilterChip(
+                                    selected = tiltEnabled,
+                                    onClick = {
+                                        playSfx(sfxBank.switchMode)
+                                        tiltEnabled = !tiltEnabled
+                                        statusText = if (tiltEnabled) "SOFT TILT ON" else "TILT OFF"
+                                    },
+                                    label = { Text(if (tiltEnabled) "TILT ON" else "TILT OFF", fontSize = 10.sp, fontWeight = FontWeight.Bold) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = theme.accent.copy(alpha = 0.22f),
+                                        selectedLabelColor = theme.accent,
+                                        containerColor = theme.card,
+                                        labelColor = theme.accent.copy(alpha = 0.7f)
+                                    )
+                                )
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        playSfx(sfxBank.switchMode)
+                                        themeIndex = (themeIndex + 1) % AppThemes.size
+                                        statusText = "THEME: ${AppThemes[themeIndex].name}"
+                                    },
+                                    label = { Text(theme.name, fontSize = 10.sp, fontWeight = FontWeight.Bold, overflow = TextOverflow.Ellipsis) },
+                                    colors = FilterChipDefaults.filterChipColors(containerColor = theme.card, labelColor = theme.accent)
+                                )
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                FilledTonalIconButton(
+                                    onClick = {
+                                        bgmEnabled = !bgmEnabled
+                                        statusText = if (bgmEnabled) "BGM ON" else "BGM MUTED"
+                                    },
+                                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                        containerColor = if (bgmEnabled) theme.dimAccent else theme.card,
+                                        contentColor = if (bgmEnabled) theme.accent else theme.accent.copy(alpha = 0.4f)
+                                    ),
+                                    modifier = Modifier.size(34.dp)
+                                ) { Text(if (bgmEnabled) "♪" else "×", fontWeight = FontWeight.Black, fontSize = 14.sp) }
+
+                                FilledTonalIconButton(
+                                    onClick = { showVolumeSlider = !showVolumeSlider },
+                                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                        containerColor = if (showVolumeSlider) theme.accent.copy(alpha = 0.22f) else theme.card,
+                                        contentColor = theme.accent
+                                    ),
+                                    modifier = Modifier.size(34.dp)
+                                ) { Text("${(bgmVolume * 100).roundToInt()}%", fontWeight = FontWeight.Bold, fontSize = 9.sp) }
+                            }
+                        }
+
+                        AnimatedVisibility(visible = tiltEnabled && tiltHoldProgress > 0f) {
+                            LinearProgressIndicator(
+                                progress = { tiltHoldProgress },
+                                color = if (tiltHoldDir == -1) theme.delete else theme.accent,
+                                trackColor = theme.card,
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
                             )
+                        }
+
+                        AnimatedVisibility(visible = showVolumeSlider) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(theme.card)
+                                    .border(1.dp, theme.accent.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text("BGM VOL", color = theme.accent, fontSize = 11.sp, fontWeight = FontWeight.Black)
+                                Slider(
+                                    value = bgmVolume,
+                                    onValueChange = { value ->
+                                        bgmVolume = value
+                                        if (value > 0f && !bgmEnabled) bgmEnabled = true
+                                    },
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = theme.accent,
+                                        activeTrackColor = theme.accent,
+                                        inactiveTrackColor = theme.dimAccent
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (!hasPermission) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Text("GRANT PHOTO ACCESS TO START", color = theme.accent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = { permLauncher.launch(permission) },
+                            colors = ButtonDefaults.buttonColors(containerColor = theme.accent, contentColor = theme.bg),
+                            shape = RoundedCornerShape(12.dp)
+                        ) { Text("ALLOW ACCESS", fontWeight = FontWeight.Black) }
+                    }
+                } else if (mode == AppMode.EDITOR) {
+                    Column(
+                        modifier = Modifier.fillMaxSize().padding(top = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(theme.card)
+                                .border(1.dp, theme.accent.copy(alpha = 0.4f), RoundedCornerShape(20.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val bmp = editorPreview
+                            if (bmp != null) {
+                                androidx.compose.foundation.Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "Edited photo",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Text("NO PHOTO SELECTED", color = theme.accent.copy(alpha = 0.7f))
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
+                            Text("BRIGHTNESS: ${(editorBrightness * 100).roundToInt()}%", color = theme.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Slider(
+                                value = editorBrightness,
+                                onValueChange = { editorBrightness = it },
+                                valueRange = -0.5f..0.5f,
+                                colors = SliderDefaults.colors(thumbColor = theme.accent, activeTrackColor = theme.accent)
+                            )
+                            Text("CROP ZOOM: ${String.format("%.1fx", editorZoom)}", color = theme.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Slider(
+                                value = editorZoom,
+                                onValueChange = { editorZoom = it },
+                                valueRange = 1f..2f,
+                                colors = SliderDefaults.colors(thumbColor = theme.accent, activeTrackColor = theme.accent)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                Button(
+                                    onClick = { editorRotation = (editorRotation + 90) % 360 },
+                                    colors = ButtonDefaults.buttonColors(containerColor = theme.dimAccent, contentColor = theme.accent),
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("ROTATE 90°", fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+                                Button(
+                                    onClick = {
+                                        editorRotation = 0
+                                        editorBrightness = 0f
+                                        editorZoom = 1f
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = theme.card, contentColor = theme.accent),
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("RESET", fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+                                Button(
+                                    enabled = !isSavingEdit && editorPreview != null,
+                                    onClick = {
+                                        val bmp = editorPreview ?: return@Button
+                                        isSavingEdit = true
+                                        scope.launch {
+                                            val ok = withContext(Dispatchers.IO) { saveEditedBitmapToGallery(context, bmp) }
+                                            isSavingEdit = false
+                                            statusText = if (ok) "SAVED TO PICTURES/EASYREMOVE" else "SAVE FAILED"
+                                            mode = AppMode.CLEANER
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = theme.accent, contentColor = theme.bg),
+                                    modifier = Modifier.weight(1f)
+                                ) { Text(if (isSavingEdit) "..." else "SAVE", fontWeight = FontWeight.Black, fontSize = 11.sp) }
+                            }
+                        }
+                    }
+                } else if (currentIndex >= photos.size) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(if (photos.isEmpty()) "NO PHOTOS FOUND" else "REVIEW DONE!", color = theme.accent, fontSize = 22.sp, fontWeight = FontWeight.Black)
+                        if (pendingDelete.isNotEmpty()) {
+                            Button(
+                                onClick = { flushBatchDelete() },
+                                colors = ButtonDefaults.buttonColors(containerColor = theme.delete, contentColor = theme.bg),
+                                shape = RoundedCornerShape(12.dp)
+                            ) { Text("DELETE QUEUED (${pendingDelete.size})", fontWeight = FontWeight.Black) }
+                        }
+                        Button(
+                            onClick = { reloadLibrary() },
+                            colors = ButtonDefaults.buttonColors(containerColor = theme.dimAccent, contentColor = theme.accent),
+                            shape = RoundedCornerShape(12.dp)
+                        ) { Text("RELOAD", fontWeight = FontWeight.Bold) }
+                    }
+                } else {
+                    val borderColor by animateColorAsState(
+                        targetValue = when {
+                            animatedOffsetX < -100f || tiltHoldDir == -1 -> theme.delete
+                            animatedOffsetX > 100f || tiltHoldDir == 1 -> theme.accent
+                            else -> theme.accent.copy(alpha = 0.45f)
+                        },
+                        animationSpec = tween(160),
+                        label = "borderColor"
+                    )
+
+                    Box(
+                        modifier = Modifier.fillMaxWidth().weight(1f).padding(vertical = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                .alpha(glowAlpha)
+                                .blur(34.dp)
+                                .background(
+                                    brush = Brush.radialGradient(colors = listOf(glowColor, Color.Transparent)),
+                                    shape = RoundedCornerShape(28.dp)
+                                )
+                        )
+
+                        AnimatedContent(
+                            targetState = currentIndex,
+                            transitionSpec = {
+                                val dir = lastActionDir
+                                (slideInHorizontally(animationSpec = tween(220)) { w -> if (dir < 0) w / 3 else -w / 3 } + fadeIn(tween(180))) togetherWith
+                                    (slideOutHorizontally(animationSpec = tween(220)) { w -> if (dir < 0) -w / 2 else w / 2 } + fadeOut(tween(160)))
+                            },
+                            label = "photoTransition"
+                        ) { idx ->
+                            val currentUri = photos.getOrNull(idx) ?: return@AnimatedContent
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .offset { IntOffset(animatedOffsetX.roundToInt(), 0) }
+                                    .scale(cardScale)
+                                    .rotate(animatedOffsetX / 45f)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(theme.card)
+                                    .border(2.dp, borderColor, RoundedCornerShape(20.dp))
+                                    .pointerInput(currentUri) {
+                                        detectHorizontalDragGestures(
+                                            onDragStart = { isDragging = true },
+                                            onDragEnd = {
+                                                isDragging = false
+                                                when {
+                                                    rawOffsetX < -210f -> queueDelete(currentUri)
+                                                    rawOffsetX > 210f -> keepPhoto(currentUri)
+                                                    else -> rawOffsetX = 0f
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                isDragging = false
+                                                rawOffsetX = 0f
+                                            },
+                                            onHorizontalDrag = { _, dragAmount -> rawOffsetX += dragAmount }
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AsyncImage(
+                                    model = currentUri,
+                                    contentDescription = "Photo to review",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+
+                                if (animatedOffsetX < -100f || tiltHoldDir == -1) {
+                                    Text(
+                                        "QUEUE DELETE",
+                                        color = theme.delete,
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.Black,
+                                        modifier = Modifier.align(Alignment.TopEnd).padding(20.dp)
+                                    )
+                                } else if (animatedOffsetX > 100f || tiltHoldDir == 1) {
+                                    Text(
+                                        "KEEP",
+                                        color = theme.accent,
+                                        fontSize = 28.sp,
+                                        fontWeight = FontWeight.Black,
+                                        modifier = Modifier.align(Alignment.TopStart).padding(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (mode == AppMode.CLEANER) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    ) {
+                        Text(statusText, color = theme.accent.copy(alpha = 0.75f), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, maxLines = 1)
+
+                        AnimatedVisibility(visible = hasPermission && currentIndex < photos.size && pendingDelete.isNotEmpty()) {
+                            Button(
+                                onClick = { flushBatchDelete() },
+                                colors = ButtonDefaults.buttonColors(containerColor = theme.delete, contentColor = theme.bg),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().height(44.dp)
+                            ) { Text("DELETE QUEUED (${pendingDelete.size})", fontWeight = FontWeight.Black, fontSize = 13.sp) }
+                        }
+
+                        if (hasPermission && currentIndex < photos.size) {
+                            val currentUri = photos[currentIndex]
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = { queueDelete(currentUri) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = theme.delete.copy(alpha = 0.2f), contentColor = theme.delete),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp)
+                                ) { Text("QUEUE DELETE", fontWeight = FontWeight.Black, fontSize = 12.sp, softWrap = false) }
+
+                                Button(
+                                    onClick = { keepPhoto(currentUri) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = theme.dimAccent, contentColor = theme.accent),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp)
+                                ) { Text("KEEP", fontWeight = FontWeight.Black, fontSize = 12.sp, softWrap = false) }
+                            }
                         }
                     }
                 }
