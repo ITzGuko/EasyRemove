@@ -49,6 +49,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -88,6 +89,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -200,11 +202,9 @@ private fun buildColorMatrix(
 ): ColorMatrix {
     val combined = ColorMatrix()
 
-    // 1. Saturation
     val satMatrix = ColorMatrix().apply { setSaturation(saturation.coerceIn(0f, 2f)) }
     combined.postConcat(satMatrix)
 
-    // 2. Contrast + Brightness
     val scale = contrast.coerceIn(0.5f, 2f)
     val translate = (-0.5f * scale + 0.5f) * 255f + (brightness * 255f)
     val cbMatrix = ColorMatrix(
@@ -217,7 +217,6 @@ private fun buildColorMatrix(
     )
     combined.postConcat(cbMatrix)
 
-    // 3. Preset filter
     val filterMatrix: ColorMatrix? = when (filter) {
         PhotoFilter.NONE -> null
         PhotoFilter.BW -> ColorMatrix().apply { setSaturation(0f) }
@@ -272,17 +271,21 @@ private fun renderEditedBitmap(
     overlayYFrac: Float
 ): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, bounds) }
-    val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-    val sample = (maxDim / 1400).coerceAtLeast(1)
+    context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, bounds)
+    }
+    val srcWidth = bounds.outWidth.coerceAtLeast(1)
+    val srcHeight = bounds.outHeight.coerceAtLeast(1)
+    val sample = (maxOf(srcWidth, srcHeight) / 1400).coerceAtLeast(1)
 
-    val decoded = context.contentResolver.openInputStream(uri)?.use { input ->
-        BitmapFactory.decodeStream(input, BitmapFactory.Options().apply { inSampleSize = sample })
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+    val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, decodeOpts)
     } ?: return null
 
     val rotated = if (rotationDeg % 360 != 0) {
-        val m = Matrix().apply { postRotate((rotationDeg % 360).toFloat()) }
-        Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true).also {
+        val matrix = Matrix().apply { postRotate((rotationDeg % 360).toFloat()) }
+        Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also {
             if (it != decoded) decoded.recycle()
         }
     } else decoded
@@ -299,7 +302,8 @@ private fun renderEditedBitmap(
     val out = Bitmap.createBitmap(cropped.width, cropped.height, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(out)
     val cm = buildColorMatrix(brightness, contrast, saturation, filter)
-    canvas.drawBitmap(cropped, 0f, 0f, Paint().apply { colorFilter = ColorMatrixColorFilter(cm) })
+    val paint = Paint().apply { colorFilter = ColorMatrixColorFilter(cm) }
+    canvas.drawBitmap(cropped, 0f, 0f, paint)
     cropped.recycle()
 
     val trimmed = overlayText.trim()
@@ -320,7 +324,7 @@ private fun renderEditedBitmap(
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
         val xPos = out.width / 2f
-        val yPos = (out.height * overlayYFrac.coerceIn(0.12f, 0.92f))
+        val yPos = out.height * overlayYFrac.coerceIn(0.12f, 0.92f)
         canvas.drawText(trimmed, xPos, yPos, strokePaint)
         canvas.drawText(trimmed, xPos, yPos, fillPaint)
     }
@@ -359,6 +363,63 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent { EasyRemoveApp() }
+    }
+}
+
+@Composable
+private fun NeonTiltBar(
+    progress: Float,
+    neonColor: Color,
+    trackColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val clamped = progress.coerceIn(0f, 1f)
+    val animatedFill by animateFloatAsState(
+        targetValue = clamped,
+        animationSpec = tween(70),
+        label = "tiltFill"
+    )
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(18.dp),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        // Soft neon halo behind the bar
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(animatedFill.coerceAtLeast(0.02f))
+                .height(14.dp)
+                .alpha(0.75f)
+                .blur(10.dp)
+                .background(
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(neonColor.copy(alpha = 0.45f), neonColor)
+                    ),
+                    shape = RoundedCornerShape(99.dp)
+                )
+        )
+        // Base track
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(7.dp)
+                .clip(RoundedCornerShape(99.dp))
+                .background(trackColor)
+                .border(1.dp, neonColor.copy(alpha = 0.35f), RoundedCornerShape(99.dp))
+        )
+        // Crisp neon fill
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(animatedFill)
+                .height(7.dp)
+                .clip(RoundedCornerShape(99.dp))
+                .background(
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(neonColor.copy(alpha = 0.7f), Color.White.copy(alpha = 0.9f), neonColor)
+                    )
+                )
+        )
     }
 }
 
@@ -513,7 +574,6 @@ fun EasyRemoveApp() {
     var statusText by remember { mutableStateOf("LEFT: QUEUE DELETE  |  RIGHT: KEEP") }
     var pendingLegacyRecoverySender by remember { mutableStateOf<IntentSender?>(null) }
 
-    // Expanded Editor state
     var editorUri by remember { mutableStateOf<Uri?>(null) }
     var editorRotation by remember { mutableIntStateOf(0) }
     var editorBrightness by remember { mutableFloatStateOf(0f) }
@@ -543,7 +603,6 @@ fun EasyRemoveApp() {
         }
     }
 
-    // Soft wrist-friendly tilt settings
     var tiltHoldProgress by remember { mutableFloatStateOf(0f) }
     var tiltHoldDir by remember { mutableIntStateOf(0) }
     var tiltHoldStartMs by remember { mutableLongStateOf(0L) }
@@ -999,11 +1058,10 @@ fun EasyRemoveApp() {
                         }
 
                         AnimatedVisibility(visible = tiltEnabled && tiltHoldProgress > 0f) {
-                            LinearProgressIndicator(
-                                progress = { tiltHoldProgress },
-                                color = if (tiltHoldDir == -1) theme.delete else theme.accent,
-                                trackColor = theme.card,
-                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                            NeonTiltBar(
+                                progress = tiltHoldProgress,
+                                neonColor = if (tiltHoldDir == -1) theme.delete else theme.accent,
+                                trackColor = theme.card
                             )
                         }
 
@@ -1082,7 +1140,6 @@ fun EasyRemoveApp() {
                                 .padding(top = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            // Filter Chips
                             Row(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1102,7 +1159,12 @@ fun EasyRemoveApp() {
                                 }
                             }
 
-                            Text("BRIGHTNESS ${(editorBrightness * 100).roundToInt()}%  |  CONTRAST ${(editorContrast * 100).roundToInt()}%", color = theme.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "BRIGHTNESS ${(editorBrightness * 100).roundToInt()}%  |  CONTRAST ${(editorContrast * 100).roundToInt()}%",
+                                color = theme.accent,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Slider(
                                     value = editorBrightness,
@@ -1120,7 +1182,12 @@ fun EasyRemoveApp() {
                                 )
                             }
 
-                            Text("SATURATION ${(editorSaturation * 100).roundToInt()}%  |  ZOOM ${String.format("%.1fx", editorZoom)}", color = theme.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "SATURATION ${(editorSaturation * 100).roundToInt()}%  |  ZOOM ${String.format(Locale.US, "%.1fx", editorZoom)}",
+                                color = theme.accent,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Slider(
                                     value = editorSaturation,
@@ -1138,7 +1205,6 @@ fun EasyRemoveApp() {
                                 )
                             }
 
-                            // Basic Text Overlay
                             OutlinedTextField(
                                 value = editorText,
                                 onValueChange = { editorText = it },
@@ -1170,19 +1236,8 @@ fun EasyRemoveApp() {
                                                     color = if (idx == editorTextColorIndex) theme.accent else Color.Gray,
                                                     shape = CircleShape
                                                 )
-                                                .pointerInput(idx) {
-                                                    detectHorizontalDragGestures { _, _ -> }
-                                                }
-                                                .let { mod ->
-                                                    mod
-                                                }
-                                        ) {
-                                            TextButton(
-                                                onClick = { editorTextColorIndex = idx },
-                                                modifier = Modifier.fillMaxSize(),
-                                                contentPadding = PaddingValues(0.dp)
-                                            ) {}
-                                        }
+                                                .clickable { editorTextColorIndex = idx }
+                                        )
                                     }
                                 }
                                 Text("POS Y", color = theme.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
